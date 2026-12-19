@@ -258,7 +258,25 @@ def _quad(img, rect, min_fill=0.15):
     c = max(cs, key=cv2.contourArea)
     if cv2.contourArea(c) < min_fill * g.size:
         return None
-    return _order(cv2.boxPoints(cv2.minAreaRect(c))) + np.array([x0, y0], np.float32)
+    # the label's real four corners (photos are often taken at an angle, so not a perfect rectangle)
+    hull = cv2.convexHull(c)
+    peri = cv2.arcLength(hull, True)
+    quad = None
+    for eps in (0.02, 0.03, 0.045, 0.06, 0.08):
+        ap = cv2.approxPolyDP(hull, eps * peri, True)
+        if len(ap) == 4:
+            quad = ap
+            break
+    if quad is None or cv2.contourArea(quad) < 0.85 * cv2.contourArea(hull):
+        quad = cv2.boxPoints(cv2.minAreaRect(c))
+    return _order(quad) + np.array([x0, y0], np.float32)
+
+
+def _same_shape(flat, qb, tol=0.2):
+    ra = max(flat.shape[:2]) / max(1, min(flat.shape[:2]))
+    wb, hb = np.linalg.norm(qb[0] - qb[1]), np.linalg.norm(qb[0] - qb[3])
+    rb = max(wb, hb) / max(1, min(wb, hb))
+    return 1 - tol < ra / rb < 1 + tol
 
 
 def _rectify(img, q):
@@ -268,26 +286,73 @@ def _rectify(img, q):
     return cv2.warpPerspective(img, M, (wa, ha))
 
 
+def _paper(img, k):
+    """The label without its print: closing removes dark text, blur keeps only light and weave shading."""
+    k = max(5, k | 1)
+    bg = cv2.morphologyEx(img, cv2.MORPH_CLOSE, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (k, k)))
+    return cv2.GaussianBlur(bg, (0, 0), k / 3)
+
+
 def _paste(B, flat, qb):
+    """Put the REAL print of the label (text, logo) onto the generated label, nothing else.
+    1. the source label is cut exactly at its edges (no fabric around it) and split into paper and ink;
+    2. the generated label is cleaned to blank paper (its AI text removed), keeping its studio light;
+    3. the real ink is laid over it with multiply, warped so the label edges coincide exactly."""
     ha, wa = flat.shape[:2]
     wb, hb = np.linalg.norm(qb[0] - qb[1]), np.linalg.norm(qb[0] - qb[3])
     if (wa > ha) != (wb > hb):  # rotate source to B's orientation
         flat = cv2.rotate(flat, cv2.ROTATE_90_CLOCKWISE)
         ha, wa = flat.shape[:2]
-    M = cv2.getPerspectiveTransform(np.float32([[0, 0], [wa, 0], [wa, ha], [0, ha]]), qb)
+    # trim a thin border so no fabric or stitching from the source photo comes along
+    t = max(1, int(round(min(ha, wa) * 0.04)))
+    flat = flat[t:ha - t, t:wa - t]
+    ha, wa = flat.shape[:2]
+    if min(ha, wa) < 6:
+        return B, False
+    f = flat.astype(np.float32)
+    ink = np.clip(f / (_paper(flat, int(min(ha, wa) * 0.2)).astype(np.float32) + 1), 0, 1)  # 1 = paper, <1 = print
+    # anything dark touching the edge of the crop is fabric, not print: drop it
+    g = cv2.cvtColor(flat, cv2.COLOR_RGB2GRAY)
+    _, light = cv2.threshold(cv2.GaussianBlur(g, (5, 5), 0), 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
+    dark = (255 - light).copy()
+    edge = np.zeros((ha + 2, wa + 2), np.uint8)
+    for x, y in [(x, 0) for x in range(wa)] + [(x, ha - 1) for x in range(wa)] + \
+                [(0, y) for y in range(ha)] + [(wa - 1, y) for y in range(ha)]:
+        if dark[y, x] == 255 and edge[y + 1, x + 1] == 0:
+            cv2.floodFill(dark, edge, (x, y), 128)
+    fabric = cv2.dilate((dark == 128).astype(np.uint8), np.ones((3, 3), np.uint8)) > 0
+    if fabric.mean() > 0.2:  # the crop is not the label itself: better no paste than a wrong one
+        return B, False
+    ink[fabric] = 1
+    ink = ink ** 1.3  # phone photos are soft; restore the print's contrast
+    # map the trimmed source onto the same trimmed area of B's label
+    src_q = np.float32([[0, 0], [wa, 0], [wa, ha], [0, ha]])
+    c = qb.mean(0)
+    qi = (c + (qb - c) * (1 - 2 * t / max(1, min(ha + 2 * t, wa + 2 * t)))).astype(np.float32)
+    M = cv2.getPerspectiveTransform(src_q, qi)
     h, w = B.shape[:2]
-    warped = cv2.warpPerspective(flat, M, (w, h), flags=cv2.INTER_CUBIC)
+    ink_w = cv2.warpPerspective(ink, M, (w, h), flags=cv2.INTER_CUBIC, borderValue=(1, 1, 1))
     mask = cv2.warpPerspective(np.full((ha, wa), 255, np.uint8), M, (w, h))
-    mask = cv2.erode(mask, np.ones((5, 5), np.uint8))
     m = mask > 200
     if m.sum() < 50:
         return B, False
-    src, dst = warped[m].astype(np.float32), B[m].astype(np.float32)
-    # match the studio light of the generated label (brightness/contrast per channel)
-    warped = np.clip((warped.astype(np.float32) - src.mean(0)) / (src.std(0) + 1e-3) * dst.std(0) + dst.mean(0),
-                     0, 255).astype(np.uint8)
-    alpha = cv2.GaussianBlur(mask, (5, 5), 0).astype(np.float32)[..., None] / 255
-    return (warped * alpha + B * (1 - alpha)).astype(np.uint8), True
+    # blank paper of the generated label, only inside the label
+    x0, y0 = np.floor(qb.min(0)).astype(int)
+    x1, y1 = np.ceil(qb.max(0)).astype(int)
+    x0, y0, x1, y1 = max(0, x0), max(0, y0), min(w, x1 + 1), min(h, y1 + 1)
+    lab = np.zeros((h, w), np.uint8)
+    cv2.fillConvexPoly(lab, np.round(qb).astype(np.int32), 255)
+    lab = cv2.erode(lab, np.ones((3, 3), np.uint8))
+    region = B[y0:y1, x0:x1]
+    paper = B.astype(np.float32).copy()
+    paper[y0:y1, x0:x1] = _paper(region, int(min(wb, hb) * 0.25)).astype(np.float32)
+    out = B.astype(np.float32)
+    inside = (lab > 0)[..., None]
+    out = np.where(inside, paper, out)          # AI text gone
+    out = np.where(m[..., None], out * ink_w, out)  # real text on
+    a = cv2.GaussianBlur(lab, (3, 3), 0).astype(np.float32)[..., None] / 255
+    out = out * a + B.astype(np.float32) * (1 - a)
+    return np.clip(out, 0, 255).astype(np.uint8), True
 
 
 def fix_labels(orig, gen, library):
@@ -325,19 +390,19 @@ def fix_labels(orig, gen, library):
         lib_i = L.get("library")
         if isinstance(lib_i, int) and 1 <= lib_i <= len(library):
             li = np.asarray(library[lib_i - 1]["image"])
-            ql = _quad(li, (0, 0, li.shape[1], li.shape[0]), min_fill=0.3)
-            flat = _rectify(li, ql) if ql is not None else li
-            source = "brand library"
+            ql = _quad(li, (0, 0, li.shape[1], li.shape[0]), min_fill=0.15)
+            if ql is not None:
+                cand = _rectify(li, ql)
+                if _same_shape(cand, qb):
+                    flat = cand
+                    source = "brand library"
         else:
             box_a = get_box(L, "box_a", "box_2d_a")
             if box_a:
                 qa = _quad(A, box_px(box_a, A.shape[1], A.shape[0], grow=0.25))
                 if qa is not None:
                     cand = _rectify(A, qa)
-                    ra = max(cand.shape[:2]) / max(1, min(cand.shape[:2]))
-                    wb, hb = np.linalg.norm(qb[0] - qb[1]), np.linalg.norm(qb[0] - qb[3])
-                    rb = max(wb, hb) / max(1, min(wb, hb))
-                    if 0.7 < ra / rb < 1.4:  # same shape, so it is the same label
+                    if _same_shape(cand, qb):  # same shape, so it is the same label
                         flat = cand
                         source = "original photo"
         if flat is None:

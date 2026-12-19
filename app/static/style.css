@@ -61,7 +61,7 @@ section[hidden] { display: none; }
 .lib .card img { width: 100%; aspect-ratio: 1; object-fit: contain; background: #F1EFE3; display: block; }
 form.add { background: var(--card); border: 1px solid var(--line); border-radius: 2px; padding: 16px; display: grid; gap: 10px; grid-template-columns: 1fr 1.4fr 1fr auto; align-items: end; }
 form.add label { font-size: 12.5px; color: var(--muted); display: grid; gap: 4px; }
-input[type=text] { font: inherit; padding: 8px 10px; border: 1px solid var(--line); border-radius: 2px; }
+input[type=text], input[type=email] { font: inherit; padding: 8px 10px; border: 1px solid var(--line); border-radius: 2px; }
 .lightbox { position: fixed; inset: 0; background: rgba(0,0,0,.85); display: grid; place-items: center; z-index: 20; cursor: zoom-out; }
 .lightbox img { max-width: 94vw; max-height: 94vh; }
 @media (max-width: 760px) { form.add { grid-template-columns: 1fr; } header { flex-wrap: wrap; } }
@@ -116,3 +116,5 @@ nav button { padding: 7px 9px; }
 .card .pair + .pair { border-top: 1px solid var(--line); }
 .actions .side { width: 52px; }
 .btn.icon { padding: 4px 8px; }
+
+select.ws { font-family: var(--mono); text-transform: uppercase; letter-spacing: .06em; font-size: 12px; border: 1px solid var(--ink); background: var(--bg); color: var(--ink); padding: 6px 8px; border-radius: 2px; }

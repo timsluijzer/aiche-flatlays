@@ -14,13 +14,13 @@
     <p class="muted">Van telefoonfoto naar studioflatlay.</p>
     <p id="err" class="err" hidden></p>
     <a class="btn primary wide" href="/auth/google">Inloggen met Google</a>
-    <p class="muted small">Alleen voor accounts van het team.</p>
+    <p class="muted small">Alleen voor het team en uitgenodigde merken.</p>
   </main>
 <script>
   const f = new URLSearchParams(location.search).get('fout');
   if (f) {
     const e = document.getElementById('err');
-    e.textContent = f === 'domein' ? 'Dit Google-account hoort niet bij het team.' : 'Inloggen mislukt, probeer het opnieuw.';
+    e.textContent = f === 'uitnodiging' || f === 'domein' ? 'Dit Google-account is nog niet uitgenodigd. Vraag om een uitnodiging en log in met precies dat adres.' : 'Inloggen mislukt, probeer het opnieuw.';
     e.hidden = false;
   }
 </script>

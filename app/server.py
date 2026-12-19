@@ -64,7 +64,8 @@ for table, col in [("batches", "collection TEXT"), ("items", "style INTEGER"), (
                    ("items", "note TEXT"), ("items", "cands TEXT"), ("items", "why TEXT"),
                    ("items", "back TEXT"), ("items", "result_back TEXT"), ("items", "st_front TEXT"),
                    ("items", "st_back TEXT"), ("items", "views INTEGER"),
-                   ("batches", "grouping INTEGER")]:
+                   ("batches", "grouping INTEGER"), ("batches", "ws TEXT"), ("library", "ws TEXT"),
+                   ("collections", "ws TEXT"), ("usage", "ws TEXT")]:
     try:
         CON.execute(f"ALTER TABLE {table} ADD COLUMN {col}")
     except sqlite3.OperationalError:
@@ -79,14 +80,51 @@ def q(sql, args=(), one=False):
     return (rows[0] if rows else None) if one else rows
 
 
+# workspaces: one per brand, each with its own batches, library, collections, costs and limit
+CON.executescript("""
+CREATE TABLE IF NOT EXISTS workspaces (id TEXT PRIMARY KEY, name TEXT, brand TEXT, limit_usd REAL, created REAL);
+CREATE TABLE IF NOT EXISTS members (email TEXT, ws TEXT, role TEXT, added REAL, PRIMARY KEY (email, ws));
+""")
+HOME_WS = "aiche"
+NEW_WS_LIMIT = float(os.environ.get("NEW_WORKSPACE_LIMIT_USD", "25"))
+if not q("SELECT 1 FROM workspaces WHERE id=?", (HOME_WS,), one=True):
+    _old = q("SELECT value FROM settings WHERE key='monthly_limit'", one=True)
+    q("INSERT INTO workspaces VALUES (?,?,?,?,?)", (HOME_WS, "AICHE", os.environ.get("BRAND_NAME", "AICHE"),
+      float(_old["value"]) if _old else float(os.environ.get("MONTHLY_LIMIT_USD", "100")), time.time()))
+for _t in ("batches", "library", "collections"):
+    q(f"UPDATE {_t} SET ws=? WHERE ws IS NULL", (HOME_WS,))
+q("UPDATE usage SET ws=(SELECT b.ws FROM batches b WHERE b.id=usage.batch) WHERE ws IS NULL AND batch IS NOT NULL")
+q("UPDATE usage SET ws=? WHERE ws IS NULL", (HOME_WS,))
+
+
 GOOGLE_ID = os.environ.get("GOOGLE_CLIENT_ID", "")
 GOOGLE_SECRET = os.environ.get("GOOGLE_CLIENT_SECRET", "")
 DOMAIN = os.environ.get("ALLOWED_DOMAIN", "aiche.world").lower()
+# admins create workspaces and set their limits; default: everyone with an address on the home domain
+ADMINS = {e.strip().lower() for e in os.environ.get("ADMIN_EMAILS", "").split(",") if e.strip()}
 BASE_URL = os.environ.get("BASE_URL", "http://localhost:8000").rstrip("/")
 DEV_LOGIN = os.environ.get("DEV_LOGIN") == "1"  # local testing only
 
 
-# ------------------------------------------------------------------ auth (Google, one domain)
+# ------------------------------------------------------------------ auth (Google; home domain or invited)
+
+def is_admin(email):
+    return email in ADMINS if ADMINS else email.endswith("@" + DOMAIN)
+
+
+def memberships(email):
+    """Workspaces this address may open, with its role in each."""
+    if is_admin(email):
+        return [{"id": r["id"], "name": r["name"], "role": "owner"}
+                for r in q("SELECT id, name FROM workspaces ORDER BY id!=?, name", (HOME_WS,))]
+    out = [{"id": r["id"], "name": r["name"], "role": r["role"]} for r in q(
+        "SELECT w.id, w.name, m.role FROM members m JOIN workspaces w ON w.id=m.ws WHERE m.email=? ORDER BY w.name",
+        (email,))]
+    if email.endswith("@" + DOMAIN) and not any(m["id"] == HOME_WS for m in out):
+        w = q("SELECT name FROM workspaces WHERE id=?", (HOME_WS,), one=True)
+        out.insert(0, {"id": HOME_WS, "name": w["name"], "role": "owner"})
+    return out
+
 
 def current_user(request: Request):
     tok = request.cookies.get("session")
@@ -96,7 +134,21 @@ def current_user(request: Request):
         email = signer.loads(tok, max_age=60 * 60 * 24 * 30)
     except BadSignature:
         raise HTTPException(401)
-    return {"email": email}
+    ms = memberships(email)
+    if not ms:
+        raise HTTPException(401)  # invitation was withdrawn
+    pick = next((m for m in ms if m["id"] == request.cookies.get("ws")), ms[0])
+    return {"email": email, "ws": pick["id"], "role": pick["role"], "admin": is_admin(email), "workspaces": ms}
+
+
+def need_owner(u):
+    if u["role"] != "owner":
+        raise HTTPException(403, "Alleen de beheerder van deze workspace kan dit.")
+
+
+def need_admin(u):
+    if not u["admin"]:
+        raise HTTPException(403, "Alleen AICHE kan dit.")
 
 
 @app.exception_handler(401)
@@ -123,7 +175,7 @@ def google_start():
     state = secrets.token_urlsafe(16)
     params = urllib.parse.urlencode({
         "client_id": GOOGLE_ID, "redirect_uri": BASE_URL + "/auth/callback", "response_type": "code",
-        "scope": "openid email", "hd": DOMAIN, "state": state, "prompt": "select_account"})
+        "scope": "openid email", "state": state, "prompt": "select_account"})
     r = RedirectResponse("https://accounts.google.com/o/oauth2/v2/auth?" + params)
     r.set_cookie("oauth_state", state, httponly=True, samesite="lax", max_age=600, secure=BASE_URL.startswith("https"))
     return r
@@ -145,23 +197,28 @@ def google_callback(request: Request, code: str = "", state: str = ""):
     except Exception:
         return RedirectResponse("/login?fout=1")
     email = str(claims.get("email", "")).lower()
-    if (claims.get("aud") != GOOGLE_ID or not claims.get("email_verified")
-            or claims.get("hd", "").lower() != DOMAIN or not email.endswith("@" + DOMAIN)):
-        return RedirectResponse("/login?fout=domein")
+    if claims.get("aud") != GOOGLE_ID or not claims.get("email_verified"):
+        return RedirectResponse("/login?fout=1")
+    if not memberships(email):
+        return RedirectResponse("/login?fout=uitnodiging")
     return _session_response(email)
 
 
 @app.get("/auth/dev")
-def dev_login():
+def dev_login(email: str = ""):
     if not DEV_LOGIN:
         raise HTTPException(404)
-    return _session_response("test@" + DOMAIN)
+    email = (email or "test@" + DOMAIN).lower()
+    if not memberships(email):
+        return RedirectResponse("/login?fout=uitnodiging")
+    return _session_response(email)
 
 
 @app.post("/logout")
 def logout():
     r = RedirectResponse("/login", status_code=303)
     r.delete_cookie("session")
+    r.delete_cookie("ws")
     return r
 
 
@@ -172,7 +229,101 @@ def index(u=Depends(current_user)):
 
 @app.get("/api/me")
 def me(u=Depends(current_user)):
-    return u
+    w = q("SELECT * FROM workspaces WHERE id=?", (u["ws"],), one=True)
+    return dict(u, name=w["name"], brand=w["brand"])
+
+
+@app.post("/api/workspace/switch")
+def switch_ws(ws: str = Form(...), u=Depends(current_user)):
+    if not any(m["id"] == ws for m in u["workspaces"]):
+        raise HTTPException(404)
+    r = JSONResponse({"ok": True})
+    r.set_cookie("ws", ws, httponly=True, samesite="lax", secure=BASE_URL.startswith("https"), max_age=60 * 60 * 24 * 365)
+    return r
+
+
+@app.post("/api/workspace")
+def edit_ws(name: str = Form(...), brand: str = Form(""), u=Depends(current_user)):
+    need_owner(u)
+    if not name.strip():
+        raise HTTPException(400, "Naam is leeg")
+    q("UPDATE workspaces SET name=?, brand=? WHERE id=?", (name.strip()[:60], (brand.strip() or name.strip())[:60], u["ws"]))
+    return {"ok": True}
+
+
+def norm_email(e):
+    e = e.strip().lower()
+    if not re.fullmatch(r"[^@\s]+@[^@\s]+\.[a-z]{2,}", e):
+        raise HTTPException(400, "Geen geldig e-mailadres")
+    return e
+
+
+@app.get("/api/team")
+def team(u=Depends(current_user)):
+    rows = [dict(r) for r in q("SELECT email, role, added FROM members WHERE ws=? ORDER BY added", (u["ws"],))]
+    return {"members": rows, "home": u["ws"] == HOME_WS, "domain": DOMAIN}
+
+
+@app.post("/api/team")
+def invite(email: str = Form(...), role: str = Form("member"), u=Depends(current_user)):
+    need_owner(u)
+    email = norm_email(email)
+    role = "owner" if role == "owner" else "member"
+    q("INSERT INTO members VALUES (?,?,?,?) ON CONFLICT(email, ws) DO UPDATE SET role=excluded.role",
+      (email, u["ws"], role, time.time()))
+    return {"ok": True}
+
+
+@app.delete("/api/team/{email}")
+def remove_member(email: str, u=Depends(current_user)):
+    need_owner(u)
+    if email.lower() == u["email"]:
+        raise HTTPException(400, "Je kunt jezelf niet verwijderen.")
+    q("DELETE FROM members WHERE email=? AND ws=?", (email.lower(), u["ws"]))
+    return {"ok": True}
+
+
+def slug(name):
+    base = re.sub(r"[^a-z0-9]+", "-", name.lower()).strip("-")[:30] or "merk"
+    s, k = base, 2
+    while q("SELECT 1 FROM workspaces WHERE id=?", (s,), one=True):
+        s, k = f"{base}-{k}", k + 1
+    return s
+
+
+@app.get("/api/admin/workspaces")
+def admin_workspaces(u=Depends(current_user)):
+    need_admin(u)
+    m = month_start()
+    return [dict(r) for r in q("""SELECT w.id, w.name, w.brand, w.limit_usd, w.created,
+        (SELECT COALESCE(SUM(cost),0) FROM usage WHERE ws=w.id AND ts>=?) month,
+        (SELECT COUNT(*) FROM members WHERE ws=w.id) members,
+        (SELECT COUNT(*) FROM items i JOIN batches b ON b.id=i.batch WHERE b.ws=w.id) items
+        FROM workspaces w ORDER BY w.id!=?, w.created""", (m, HOME_WS))]
+
+
+@app.post("/api/admin/workspaces")
+def create_ws(name: str = Form(...), owner: str = Form(""), limit: float = Form(NEW_WS_LIMIT), u=Depends(current_user)):
+    need_admin(u)
+    if not name.strip():
+        raise HTTPException(400, "Naam is leeg")
+    if limit < 0:
+        raise HTTPException(400, "Limiet moet positief zijn")
+    wid = slug(name)
+    q("INSERT INTO workspaces VALUES (?,?,?,?,?)", (wid, name.strip()[:60], name.strip()[:60], limit, time.time()))
+    if owner.strip():
+        q("INSERT OR REPLACE INTO members VALUES (?,?,?,?)", (norm_email(owner), wid, "owner", time.time()))
+    return {"id": wid}
+
+
+@app.post("/api/admin/workspaces/{wid}/limit")
+def set_ws_limit(wid: str, limit: float = Form(...), u=Depends(current_user)):
+    need_admin(u)
+    if limit < 0:
+        raise HTTPException(400, "Limiet moet positief zijn")
+    q("UPDATE workspaces SET limit_usd=? WHERE id=?", (limit, wid))
+    resume_paused(wid)
+    return {"ok": True}
 
 
 # ------------------------------------------------------------------ costs and monthly limit
@@ -187,14 +338,21 @@ def day_start(now=None):
     return time.mktime((t.tm_year, t.tm_mon, t.tm_mday, 0, 0, 0, 0, 0, -1))
 
 
-def monthly_limit():
-    r = q("SELECT value FROM settings WHERE key='monthly_limit'", one=True)
-    return float(r["value"]) if r else float(os.environ.get("MONTHLY_LIMIT_USD", "100"))
+def monthly_limit(ws):
+    r = q("SELECT limit_usd FROM workspaces WHERE id=?", (ws,), one=True)
+    return r["limit_usd"] if r and r["limit_usd"] is not None else NEW_WS_LIMIT
 
 
-def spent_since(ts):
-    r = q("SELECT COALESCE(SUM(cost),0) c FROM usage WHERE ts>=?", (ts,), one=True)
+def spent_since(ts, ws):
+    r = q("SELECT COALESCE(SUM(cost),0) c FROM usage WHERE ts>=? AND ws=?", (ts, ws), one=True)
     return r["c"]
+
+
+def use_ws(ws):
+    """Tell the pipeline (this worker thread) whose budget and brand it works for."""
+    w = q("SELECT brand FROM workspaces WHERE id=?", (ws,), one=True)
+    pipeline._ctx.ws = ws
+    pipeline._ctx.brand = (w["brand"] if w else "") or ""
 
 
 def record_usage(item_id, model, cost):
@@ -202,11 +360,13 @@ def record_usage(item_id, model, cost):
     if item_id:
         r = q("SELECT batch FROM items WHERE id=?", (item_id,), one=True)
         batch = r["batch"] if r else None
-    q("INSERT INTO usage VALUES (?,?,?,?,?)", (time.time(), item_id, batch, model, cost))
+    q("INSERT INTO usage (ts, item, batch, model, cost, ws) VALUES (?,?,?,?,?,?)",
+      (time.time(), item_id, batch, model, cost, getattr(pipeline._ctx, "ws", None) or HOME_WS))
 
 
 def check_budget():
-    if spent_since(month_start()) >= monthly_limit():
+    ws = getattr(pipeline._ctx, "ws", None) or HOME_WS
+    if spent_since(month_start(), ws) >= monthly_limit(ws):
         raise pipeline.BudgetExceeded("Maandlimiet bereikt")
 
 
@@ -217,31 +377,32 @@ pipeline.budget_check = check_budget
 @app.get("/api/costs")
 def costs(u=Depends(current_user)):
     m = month_start()
+    ws = u["ws"]
     per_batch = [dict(r) for r in q("""SELECT b.id, b.name, COALESCE(SUM(u.cost),0) cost, COUNT(DISTINCT i.id) items
         FROM batches b JOIN items i ON i.batch=b.id LEFT JOIN usage u ON u.item=i.id
-        WHERE b.created>=? GROUP BY b.id ORDER BY b.created DESC""", (m,))]
-    return {"today": spent_since(day_start()), "month": spent_since(m), "limit": monthly_limit(),
-            "per_batch": per_batch}
+        WHERE b.created>=? AND b.ws=? GROUP BY b.id ORDER BY b.created DESC""", (m, ws))]
+    return {"today": spent_since(day_start(), ws), "month": spent_since(m, ws), "limit": monthly_limit(ws),
+            "per_batch": per_batch, "can_set": u["admin"]}
+
+
+def resume_paused(ws):
+    """Restart items that the monthly limit had paused, once there is room again."""
+    if spent_since(month_start(), ws) < monthly_limit(ws):
+        for r in q("SELECT i.id FROM items i JOIN batches b ON b.id=i.batch WHERE i.status='paused' AND b.ws=?", (ws,)):
+            q("UPDATE items SET status='queued', progress='in de wachtrij' WHERE id=?", (r["id"],))
+            pool.submit(run_item, r["id"])
 
 
 @app.post("/api/settings/limit")
 def set_limit(limit: float = Form(...), u=Depends(current_user)):
-    if limit < 0:
-        raise HTTPException(400, "Limiet moet positief zijn")
-    q("INSERT OR REPLACE INTO settings VALUES ('monthly_limit', ?)", (str(limit),))
-    # resume items that were paused by the limit
-    if spent_since(month_start()) < limit:
-        for r in q("SELECT id FROM items WHERE status='paused'"):
-            q("UPDATE items SET status='queued', progress='in de wachtrij' WHERE id=?", (r["id"],))
-            pool.submit(run_item, r["id"])
-    return {"ok": True}
+    return set_ws_limit(u["ws"], limit, u)
 
 
 # ------------------------------------------------------------------ brand library
 
-def library_items():
+def library_items(ws):
     out = []
-    for r in q("SELECT * FROM library ORDER BY created"):
+    for r in q("SELECT * FROM library WHERE ws=? ORDER BY created", (ws,)):
         try:
             out.append({"name": r["name"], "note": r["note"] or "", "image": pipeline.load(r["path"])})
         except Exception:
@@ -251,7 +412,8 @@ def library_items():
 
 @app.get("/api/library")
 def get_library(u=Depends(current_user)):
-    return [{"id": r["id"], "name": r["name"], "note": r["note"]} for r in q("SELECT * FROM library ORDER BY created")]
+    return [{"id": r["id"], "name": r["name"], "note": r["note"]}
+            for r in q("SELECT * FROM library WHERE ws=? ORDER BY created", (u["ws"],))]
 
 
 @app.post("/api/library")
@@ -266,13 +428,14 @@ async def add_library(name: str = Form(...), note: str = Form(""), file: UploadF
     except Exception:
         os.remove(path)
         raise HTTPException(400, "Geen geldige afbeelding")
-    q("INSERT INTO library VALUES (?,?,?,?,?)", (lid, name.strip(), note.strip(), path, time.time()))
+    q("INSERT INTO library (id, name, note, path, created, ws) VALUES (?,?,?,?,?,?)",
+      (lid, name.strip(), note.strip(), path, time.time(), u["ws"]))
     return {"id": lid}
 
 
 @app.delete("/api/library/{lid}")
 def del_library(lid: str, u=Depends(current_user)):
-    r = q("SELECT path FROM library WHERE id=?", (lid,), one=True)
+    r = q("SELECT path FROM library WHERE id=? AND ws=?", (lid, u["ws"]), one=True)
     if r:
         q("DELETE FROM library WHERE id=?", (lid,))
         try:
@@ -284,7 +447,7 @@ def del_library(lid: str, u=Depends(current_user)):
 
 @app.get("/files/library/{lid}")
 def library_file(lid: str, u=Depends(current_user)):
-    r = q("SELECT path FROM library WHERE id=?", (lid,), one=True)
+    r = q("SELECT path FROM library WHERE id=? AND ws=?", (lid, u["ws"]), one=True)
     if not r:
         raise HTTPException(404)
     return FileResponse(r["path"])
@@ -306,9 +469,11 @@ def combined(*states):
 
 
 def run_item(item_id, sides=("front", "back")):
-    it = q("SELECT * FROM items WHERE id=?", (item_id,), one=True)
+    it = q("SELECT i.*, b.ws FROM items i JOIN batches b ON b.id=i.batch WHERE i.id=?", (item_id,), one=True)
     if not it:
         return
+    ws = it["ws"]
+    use_ws(ws)
     q("UPDATE items SET status='running', progress='starten' WHERE id=?", (item_id,))
     def setp(m):
         if not q("SELECT 1 FROM items WHERE id=?", (item_id,), one=True):
@@ -331,7 +496,7 @@ def run_item(item_id, sides=("front", "back")):
                 continue
             pair = it["result"] if side == "back" and it["result"] and os.path.exists(it["result"]) else None
             res = pipeline.process_item(
-                src, closeups, style_refs(), library_items(), os.path.join(work, side), tries=TRIES,
+                src, closeups, style_refs(), library_items(ws), os.path.join(work, side), tries=TRIES,
                 progress=lambda m, side=side: setp(("achterkant: " if side == "back" else ("voorkant: " if it["back"] else "")) + m),
                 item_id=item_id, note=it["note"] or "", side=side, pair_path=pair)
             log += [dict(l, side=side) for l in res["log"]]
@@ -365,9 +530,10 @@ def styles_of(cid):
 
 def match_item(item_id):
     """Link a finished item to its row in the collection Excel: folder name first, else the drawings."""
-    it = q("SELECT i.*, b.collection FROM items i JOIN batches b ON b.id=i.batch WHERE i.id=?", (item_id,), one=True)
+    it = q("SELECT i.*, b.collection, b.ws FROM items i JOIN batches b ON b.id=i.batch WHERE i.id=?", (item_id,), one=True)
     if not it or not it["collection"] or it["match"] == "hand":
         return
+    use_ws(it["ws"])
     styles = styles_of(it["collection"])
     if not styles:
         return
@@ -397,8 +563,8 @@ def safe(name):
 @app.post("/api/batches")
 async def create_batch(request: Request, u=Depends(current_user)):
     """multipart: files[] with paths[] (relative path, 'map/foto.jpg' groups photos into one item)."""
-    if spent_since(month_start()) >= monthly_limit():
-        raise HTTPException(400, "De maandlimiet is bereikt. Verhoog hem onder Kosten.")
+    if spent_since(month_start(), u["ws"]) >= monthly_limit(u["ws"]):
+        raise HTTPException(400, "De maandlimiet van deze workspace is bereikt.")
     form = await request.form()
     files, paths = form.getlist("files"), form.getlist("paths")
     if not files:
@@ -424,17 +590,17 @@ async def create_batch(request: Request, u=Depends(current_user)):
         raise HTTPException(400, "Geen foto's gevonden (jpg, png, heic)")
     name = form.get("name") or time.strftime("Batch %d-%m %H:%M")
     cid = form.get("collection") or None
-    if cid and not q("SELECT id FROM collections WHERE id=?", (cid,), one=True):
+    if cid and not q("SELECT id FROM collections WHERE id=? AND ws=?", (cid, u["ws"]), one=True):
         cid = None
-    q("INSERT INTO batches (id, name, owner, created, collection) VALUES (?,?,?,?,?)",
-      (bid, name, u["email"], time.time(), cid))
+    q("INSERT INTO batches (id, name, owner, created, collection, ws) VALUES (?,?,?,?,?,?)",
+      (bid, name, u["email"], time.time(), cid, u["ws"]))
     for key, photos in sorted(groups.items()):
         photos.sort()
         add_item(bid, os.path.splitext(key.split("/")[-1])[0], [p for _, p in photos])
     if loose:
         loose.sort()  # phone names are in shooting order, so one garment's photos are next to each other
         q("UPDATE batches SET grouping=1 WHERE id=?", (bid,))
-        pool.submit(group_loose, bid, [p for _, p in loose], [n for n, _ in loose])
+        pool.submit(group_loose, bid, [p for _, p in loose], [n for n, _ in loose], u["ws"])
     return {"id": bid, "items": len(groups)}
 
 
@@ -446,9 +612,11 @@ def add_item(bid, name, photos):
     pool.submit(run_item, iid)
 
 
-def group_loose(bid, paths, names):
+def group_loose(bid, paths, names, ws):
     """Loose photos: let the AI decide which belong to the same garment (in chunks of consecutive photos)."""
     try:
+        use_ws(ws)
+        pipeline._ctx.item = None
         name_of = dict(zip(paths, names))
         for start in range(0, len(paths), 20):
             for g in pipeline.group_photos(paths[start:start + 20]):
@@ -460,11 +628,23 @@ def group_loose(bid, paths, names):
         q("UPDATE batches SET grouping=0 WHERE id=?", (bid,))
 
 
-@app.delete("/api/items/{iid}")
-def delete_item(iid: str, u=Depends(current_user)):
-    it = q("SELECT status FROM items WHERE id=?", (iid,), one=True)
+def own_item(iid, u):
+    it = q("SELECT i.* FROM items i JOIN batches b ON b.id=i.batch WHERE i.id=? AND b.ws=?", (iid, u["ws"]), one=True)
     if not it:
         raise HTTPException(404)
+    return it
+
+
+def own_batch(bid, u):
+    b = q("SELECT * FROM batches WHERE id=? AND ws=?", (bid, u["ws"]), one=True)
+    if not b:
+        raise HTTPException(404)
+    return b
+
+
+@app.delete("/api/items/{iid}")
+def delete_item(iid: str, u=Depends(current_user)):
+    own_item(iid, u)
     q("DELETE FROM items WHERE id=?", (iid,))  # a running job finds its item gone and its updates touch nothing
     return {"ok": True}
 
@@ -474,15 +654,14 @@ def list_batches(u=Depends(current_user)):
     rows = q("""SELECT b.*, COUNT(i.id) n, SUM(i.status='ok') ok, SUM(i.status='review') review,
                 SUM(i.status IN ('queued','running')) busy, SUM(i.status='error') err,
                 SUM(i.status='paused') paused
-                FROM batches b LEFT JOIN items i ON i.batch=b.id GROUP BY b.id ORDER BY b.created DESC LIMIT 100""")
+                FROM batches b LEFT JOIN items i ON i.batch=b.id WHERE b.ws=?
+                GROUP BY b.id ORDER BY b.created DESC LIMIT 100""", (u["ws"],))
     return [dict(r) for r in rows]
 
 
 @app.get("/api/batches/{bid}")
 def get_batch(bid: str, u=Depends(current_user)):
-    b = q("SELECT * FROM batches WHERE id=?", (bid,), one=True)
-    if not b:
-        raise HTTPException(404)
+    b = own_batch(bid, u)
     items = [{"id": r["id"], "name": r["name"], "status": r["status"], "progress": r["progress"],
               "closeups": len(json.loads(r["closeups"])), "log": json.loads(r["log"] or "[]"),
               "style": r["style"], "match": r["match"], "note": r["note"] or "", "why": r["why"] or "",
@@ -499,6 +678,7 @@ def get_batch(bid: str, u=Depends(current_user)):
 
 @app.delete("/api/batches/{bid}")
 def delete_batch(bid: str, u=Depends(current_user)):
+    own_batch(bid, u)
     q("DELETE FROM items WHERE batch=?", (bid,))
     q("DELETE FROM batches WHERE id=?", (bid,))
     return {"ok": True}
@@ -506,9 +686,7 @@ def delete_batch(bid: str, u=Depends(current_user)):
 
 @app.post("/api/items/{iid}/retry")
 def retry(iid: str, note: str = Form(""), side: str = Form("both"), u=Depends(current_user)):
-    it = q("SELECT id FROM items WHERE id=?", (iid,), one=True)
-    if not it:
-        raise HTTPException(404)
+    own_item(iid, u)
     sides = ("front",) if side == "front" else ("back",) if side == "back" else ("front", "back")
     q("UPDATE items SET status='queued', progress='in de wachtrij', note=? WHERE id=?", (note.strip()[:500], iid))
     pool.submit(run_item, iid, sides)
@@ -518,9 +696,7 @@ def retry(iid: str, note: str = Form(""), side: str = Form("both"), u=Depends(cu
 @app.post("/api/items/{iid}/upload")
 async def upload_own(iid: str, file: UploadFile = File(...), side: str = Form("front"), u=Depends(current_user)):
     """The team's own (Photoshop) version replaces the AI result and counts as final."""
-    it = q("SELECT * FROM items WHERE id=?", (iid,), one=True)
-    if not it:
-        raise HTTPException(404)
+    it = own_item(iid, u)
     if it["status"] in ("queued", "running"):
         raise HTTPException(400, "Dit item is nog bezig.")
     d = os.path.join(DATA, "work", iid)
@@ -547,7 +723,11 @@ async def upload_own(iid: str, file: UploadFile = File(...), side: str = Form("f
 
 @app.post("/api/items/{iid}/style")
 def set_style(iid: str, style: str = Form(""), u=Depends(current_user)):
+    it = own_item(iid, u)
     sid = int(style) if style.strip().isdigit() else None
+    if sid and not q("""SELECT 1 FROM styles s JOIN collections c ON c.id=s.collection JOIN batches b ON b.collection=c.id
+                       WHERE s.id=? AND b.id=?""", (sid, it["batch"]), one=True):
+        raise HTTPException(400, "Deze regel hoort niet bij de collectie van deze batch.")
     q("UPDATE items SET style=?, match=? WHERE id=?", (sid, "hand" if sid else None, iid))
     return {"ok": True}
 
@@ -559,7 +739,8 @@ def list_collections(u=Depends(current_user)):
     rows = q("""SELECT c.id, c.season, c.name, c.filename, c.created, COUNT(s.id) styles,
                 (SELECT COUNT(DISTINCT i.style) FROM items i JOIN styles s2 ON s2.id=i.style
                  WHERE s2.collection=c.id AND i.status='ok' AND i.match='hand') done
-                FROM collections c LEFT JOIN styles s ON s.collection=c.id GROUP BY c.id ORDER BY c.created DESC""")
+                FROM collections c LEFT JOIN styles s ON s.collection=c.id WHERE c.ws=?
+                GROUP BY c.id ORDER BY c.created DESC""", (u["ws"],))
     return [dict(r) for r in rows]
 
 
@@ -577,7 +758,8 @@ async def add_collection(file: UploadFile = File(...), u=Depends(current_user)):
         sheet, season, name, styles = collection.read_excel(path, os.path.join(d, "drawings"))
     except Exception as e:
         raise HTTPException(400, f"Excel niet gelezen: {e}")
-    q("INSERT INTO collections VALUES (?,?,?,?,?,?,?)", (cid, season, name, file.filename, path, sheet, time.time()))
+    q("INSERT INTO collections (id, season, name, filename, xlsx, sheet, created, ws) VALUES (?,?,?,?,?,?,?,?)",
+      (cid, season, name, file.filename, path, sheet, time.time(), u["ws"]))
     for s in styles:
         q("INSERT INTO styles (collection, row, no, name, category, color, style_number, drawing) VALUES (?,?,?,?,?,?,?,?)",
           (cid, s["row"], s["no"], s["name"], s["category"], s["color"], s["style_number"], s["drawing"]))
@@ -586,7 +768,7 @@ async def add_collection(file: UploadFile = File(...), u=Depends(current_user)):
 
 @app.get("/api/collections/{cid}")
 def get_collection(cid: str, u=Depends(current_user)):
-    c = q("SELECT * FROM collections WHERE id=?", (cid,), one=True)
+    c = q("SELECT * FROM collections WHERE id=? AND ws=?", (cid, u["ws"]), one=True)
     if not c:
         raise HTTPException(404)
     out = []
@@ -601,6 +783,8 @@ def get_collection(cid: str, u=Depends(current_user)):
 
 @app.delete("/api/collections/{cid}")
 def del_collection(cid: str, u=Depends(current_user)):
+    if not q("SELECT 1 FROM collections WHERE id=? AND ws=?", (cid, u["ws"]), one=True):
+        raise HTTPException(404)
     q("UPDATE items SET style=NULL, match=NULL WHERE style IN (SELECT id FROM styles WHERE collection=?)", (cid,))
     q("DELETE FROM styles WHERE collection=?", (cid,))
     q("UPDATE batches SET collection=NULL WHERE collection=?", (cid,))
@@ -610,7 +794,8 @@ def del_collection(cid: str, u=Depends(current_user)):
 
 @app.get("/files/style/{sid}")
 def style_drawing(sid: int, u=Depends(current_user)):
-    r = q("SELECT drawing FROM styles WHERE id=?", (sid,), one=True)
+    r = q("SELECT s.drawing FROM styles s JOIN collections c ON c.id=s.collection WHERE s.id=? AND c.ws=?",
+          (sid, u["ws"]), one=True)
     if not r or not r["drawing"] or not os.path.exists(r["drawing"]):
         raise HTTPException(404)
     return FileResponse(r["drawing"])
@@ -618,9 +803,7 @@ def style_drawing(sid: int, u=Depends(current_user)):
 
 @app.get("/files/item/{iid}/{kind}")
 def item_file(iid: str, kind: str, u=Depends(current_user)):
-    it = q("SELECT * FROM items WHERE id=?", (iid,), one=True)
-    if not it:
-        raise HTTPException(404)
+    it = own_item(iid, u)
     path = {"result": it["result"], "result_back": it["result_back"], "original": it["main"],
             "original_back": it["back"]}.get(kind)
     if not path or not os.path.exists(path):
@@ -636,6 +819,7 @@ def item_file(iid: str, kind: str, u=Depends(current_user)):
 
 @app.get("/api/batches/{bid}/zip")
 def batch_zip(bid: str, which: str = "ok", u=Depends(current_user)):
+    own_batch(bid, u)
     states = ("ok",) if which == "ok" else ("ok", "review")
     rows = q("""SELECT i.*, s.no s_no, s.name s_name, s.color s_color, s.style_number s_number FROM items i
                 LEFT JOIN styles s ON s.id=i.style AND i.match='hand' WHERE i.batch=? AND i.result IS NOT NULL""", (bid,))

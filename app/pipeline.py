@@ -590,7 +590,7 @@ def check(orig, gen, details, library, replaced=()):
     if replaced:
         note = ("\nAlready verified: these labels in B were replaced with the real label pixels, so their text is correct "
                 "even if it looks soft at this size. Do not report their text: " + "; ".join(replaced))
-    parts.append({"text": CHECK_PROMPT.replace("{brand}", BRAND) + note})
+    parts.append({"text": CHECK_PROMPT.replace("{brand}", getattr(_ctx, "brand", None) or BRAND) + note})
     v = call_json(parts)
     if isinstance(v, list):
         v = v[0] if v else {}

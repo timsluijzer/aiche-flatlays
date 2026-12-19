@@ -19,7 +19,7 @@ from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Redirect
 from fastapi.staticfiles import StaticFiles
 from itsdangerous import BadSignature, URLSafeTimedSerializer
 
-from . import pipeline
+from . import collection, pipeline
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 DATA = os.environ.get("DATA_DIR", os.path.join(HERE, "..", "data"))
@@ -29,6 +29,7 @@ SECRET = os.environ.get("SECRET_KEY") or secrets.token_hex(32)
 IMG_EXT = (".jpg", ".jpeg", ".png", ".webp", ".heic", ".heif")
 os.makedirs(os.path.join(DATA, "uploads"), exist_ok=True)
 os.makedirs(os.path.join(DATA, "library"), exist_ok=True)
+os.makedirs(os.path.join(DATA, "collections"), exist_ok=True)
 
 app = FastAPI()
 app.mount("/static", StaticFiles(directory=os.path.join(HERE, "static")), name="static")
@@ -53,7 +54,18 @@ CREATE TABLE IF NOT EXISTS items (id TEXT PRIMARY KEY, batch TEXT, name TEXT, ma
 CREATE TABLE IF NOT EXISTS library (id TEXT PRIMARY KEY, name TEXT, note TEXT, path TEXT, created REAL);
 CREATE TABLE IF NOT EXISTS usage (ts REAL, item TEXT, batch TEXT, model TEXT, cost REAL);
 CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT);
+CREATE TABLE IF NOT EXISTS collections (id TEXT PRIMARY KEY, season TEXT, name TEXT, filename TEXT, xlsx TEXT,
+  sheet TEXT, created REAL);
+CREATE TABLE IF NOT EXISTS styles (id INTEGER PRIMARY KEY AUTOINCREMENT, collection TEXT, row INTEGER, no TEXT,
+  name TEXT, category TEXT, color TEXT, style_number TEXT, drawing TEXT);
 """)
+# columns added after the first release
+for table, col in [("batches", "collection TEXT"), ("items", "style INTEGER"), ("items", "match TEXT"),
+                   ("items", "note TEXT")]:
+    try:
+        CON.execute(f"ALTER TABLE {table} ADD COLUMN {col}")
+    except sqlite3.OperationalError:
+        pass
 
 
 def q(sql, args=(), one=False):
@@ -291,14 +303,44 @@ def run_item(item_id):
         res = pipeline.process_item(
             it["main"], json.loads(it["closeups"]), style_refs(), library_items(),
             os.path.join(DATA, "work", item_id), tries=TRIES,
-            progress=lambda m: q("UPDATE items SET progress=? WHERE id=?", (m, item_id)), item_id=item_id)
+            progress=lambda m: q("UPDATE items SET progress=? WHERE id=?", (m, item_id)), item_id=item_id,
+            note=it["note"] or "")
         q("UPDATE items SET status=?, progress='', result=?, log=? WHERE id=?",
           (res["status"], res["result"], json.dumps(res["log"]), item_id))
+        if res["result"]:
+            match_item(item_id)
     except pipeline.BudgetExceeded:
         q("UPDATE items SET status='paused', progress='maandlimiet bereikt' WHERE id=?", (item_id,))
     except Exception as e:
         q("UPDATE items SET status='error', progress=?, log=? WHERE id=?",
           (str(e)[:200], json.dumps([{"error": str(e)[:500]}]), item_id))
+
+
+def styles_of(cid):
+    return [dict(r) for r in q("SELECT * FROM styles WHERE collection=? ORDER BY row", (cid,))]
+
+
+def match_item(item_id):
+    """Link a finished item to its row in the collection Excel: folder name first, else the drawings."""
+    it = q("SELECT i.*, b.collection FROM items i JOIN batches b ON b.id=i.batch WHERE i.id=?", (item_id,), one=True)
+    if not it or not it["collection"] or it["match"] == "hand":
+        return
+    styles = styles_of(it["collection"])
+    if not styles:
+        return
+    s = collection.match_by_name(it["name"], styles)
+    how = "naam"
+    if not s:
+        q("UPDATE items SET progress='koppelen aan Excel' WHERE id=?", (item_id,))
+        pipeline._ctx.item = item_id
+        try:
+            s, sure = collection.match_by_drawing(it["result"], styles)
+        except pipeline.BudgetExceeded:
+            raise
+        except Exception:
+            s, sure = None, False
+        how = "tekening" if sure else "twijfel"
+    q("UPDATE items SET style=?, match=?, progress='' WHERE id=?", (s["id"] if s else None, how if s else None, item_id))
 
 
 def safe(name):
@@ -332,11 +374,16 @@ async def create_batch(request: Request, u=Depends(current_user)):
     if not groups:
         raise HTTPException(400, "Geen foto's gevonden (jpg, png, heic)")
     name = form.get("name") or time.strftime("Batch %d-%m %H:%M")
-    q("INSERT INTO batches VALUES (?,?,?,?)", (bid, name, u["email"], time.time()))
+    cid = form.get("collection") or None
+    if cid and not q("SELECT id FROM collections WHERE id=?", (cid,), one=True):
+        cid = None
+    q("INSERT INTO batches (id, name, owner, created, collection) VALUES (?,?,?,?,?)",
+      (bid, name, u["email"], time.time(), cid))
     for key, photos in sorted(groups.items()):
         photos.sort()  # first photo (e.g. IMG_0001) is the overview, the rest are close-ups
         iid = uuid.uuid4().hex[:12]
-        q("INSERT INTO items VALUES (?,?,?,?,?,?,?,?,?,?)",
+        q("INSERT INTO items (id, batch, name, main, closeups, status, progress, result, log, created) "
+          "VALUES (?,?,?,?,?,?,?,?,?,?)",
           (iid, bid, os.path.splitext(key.split("/")[-1])[0], photos[0][1], json.dumps([p for _, p in photos[1:]]),
            "queued", "in de wachtrij", None, "[]", time.time()))
         pool.submit(run_item, iid)
@@ -358,10 +405,15 @@ def get_batch(bid: str, u=Depends(current_user)):
     if not b:
         raise HTTPException(404)
     items = [{"id": r["id"], "name": r["name"], "status": r["status"], "progress": r["progress"],
-              "closeups": len(json.loads(r["closeups"])), "log": json.loads(r["log"] or "[]")}
+              "closeups": len(json.loads(r["closeups"])), "log": json.loads(r["log"] or "[]"),
+              "style": r["style"], "match": r["match"], "note": r["note"] or ""}
              for r in q("SELECT * FROM items WHERE batch=? ORDER BY name", (bid,))]
     cost = q("SELECT COALESCE(SUM(cost),0) c FROM usage WHERE batch=?", (bid,), one=True)["c"]
-    return {"batch": dict(b), "items": items, "cost": cost}
+    styles = [{"id": s["id"], "no": s["no"], "name": s["name"], "color": s["color"]}
+              for s in styles_of(b["collection"])] if b["collection"] else []
+    coll = q("SELECT season, name FROM collections WHERE id=?", (b["collection"],), one=True) if b["collection"] else None
+    return {"batch": dict(b), "items": items, "cost": cost, "styles": styles,
+            "collection": dict(coll) if coll else None}
 
 
 @app.delete("/api/batches/{bid}")
@@ -372,13 +424,110 @@ def delete_batch(bid: str, u=Depends(current_user)):
 
 
 @app.post("/api/items/{iid}/retry")
-def retry(iid: str, u=Depends(current_user)):
+def retry(iid: str, note: str = Form(""), u=Depends(current_user)):
     it = q("SELECT id FROM items WHERE id=?", (iid,), one=True)
     if not it:
         raise HTTPException(404)
-    q("UPDATE items SET status='queued', progress='in de wachtrij', result=NULL WHERE id=?", (iid,))
+    q("UPDATE items SET status='queued', progress='in de wachtrij', result=NULL, note=? WHERE id=?",
+      (note.strip()[:500], iid))
     pool.submit(run_item, iid)
     return {"ok": True}
+
+
+@app.post("/api/items/{iid}/upload")
+async def upload_own(iid: str, file: UploadFile = File(...), u=Depends(current_user)):
+    """The team's own (Photoshop) version replaces the AI result and counts as final."""
+    it = q("SELECT * FROM items WHERE id=?", (iid,), one=True)
+    if not it:
+        raise HTTPException(404)
+    if it["status"] in ("queued", "running"):
+        raise HTTPException(400, "Dit item is nog bezig.")
+    d = os.path.join(DATA, "work", iid)
+    os.makedirs(d, exist_ok=True)
+    raw = os.path.join(d, "own_upload" + (os.path.splitext(file.filename or "")[1].lower() or ".jpg"))
+    with open(raw, "wb") as f:
+        f.write(await file.read())
+    try:
+        im = pipeline.load(raw)
+    except Exception:
+        raise HTTPException(400, "Geen geldige afbeelding")
+    out = os.path.join(d, f"own_{int(time.time())}.jpg")
+    im.save(out, quality=95)
+    log = json.loads(it["log"] or "[]") + [{"own_upload": u["email"], "ts": time.time()}]
+    q("UPDATE items SET status='ok', progress='', result=?, log=? WHERE id=?", (out, json.dumps(log), iid))
+    if not it["style"]:
+        pool.submit(match_item, iid)
+    return {"ok": True}
+
+
+@app.post("/api/items/{iid}/style")
+def set_style(iid: str, style: str = Form(""), u=Depends(current_user)):
+    sid = int(style) if style.strip().isdigit() else None
+    q("UPDATE items SET style=?, match=? WHERE id=?", (sid, "hand" if sid else None, iid))
+    return {"ok": True}
+
+
+# ------------------------------------------------------------------ collections (season Excel)
+
+@app.get("/api/collections")
+def list_collections(u=Depends(current_user)):
+    rows = q("""SELECT c.id, c.season, c.name, c.filename, c.created, COUNT(s.id) styles,
+                (SELECT COUNT(DISTINCT i.style) FROM items i JOIN styles s2 ON s2.id=i.style
+                 WHERE s2.collection=c.id AND i.status='ok') done
+                FROM collections c LEFT JOIN styles s ON s.collection=c.id GROUP BY c.id ORDER BY c.created DESC""")
+    return [dict(r) for r in rows]
+
+
+@app.post("/api/collections")
+async def add_collection(file: UploadFile = File(...), u=Depends(current_user)):
+    if not (file.filename or "").lower().endswith((".xlsx", ".xlsm")):
+        raise HTTPException(400, "Upload de Excel (.xlsx) van het seizoen.")
+    cid = uuid.uuid4().hex[:12]
+    d = os.path.join(DATA, "collections", cid)
+    os.makedirs(d)
+    path = os.path.join(d, "source.xlsx")
+    with open(path, "wb") as f:
+        f.write(await file.read())
+    try:
+        sheet, season, name, styles = collection.read_excel(path, os.path.join(d, "drawings"))
+    except Exception as e:
+        raise HTTPException(400, f"Excel niet gelezen: {e}")
+    q("INSERT INTO collections VALUES (?,?,?,?,?,?,?)", (cid, season, name, file.filename, path, sheet, time.time()))
+    for s in styles:
+        q("INSERT INTO styles (collection, row, no, name, category, color, style_number, drawing) VALUES (?,?,?,?,?,?,?,?)",
+          (cid, s["row"], s["no"], s["name"], s["category"], s["color"], s["style_number"], s["drawing"]))
+    return {"id": cid, "season": season, "name": name, "styles": len(styles)}
+
+
+@app.get("/api/collections/{cid}")
+def get_collection(cid: str, u=Depends(current_user)):
+    c = q("SELECT * FROM collections WHERE id=?", (cid,), one=True)
+    if not c:
+        raise HTTPException(404)
+    out = []
+    for s in styles_of(cid):
+        its = q("SELECT id, status FROM items WHERE style=? AND result IS NOT NULL ORDER BY status='ok' DESC, created DESC",
+                (s["id"],))
+        out.append({"id": s["id"], "no": s["no"], "name": s["name"], "category": s["category"], "color": s["color"],
+                    "drawing": bool(s["drawing"]), "items": [dict(i) for i in its]})
+    return {"collection": {k: c[k] for k in ("id", "season", "name", "filename")}, "styles": out}
+
+
+@app.delete("/api/collections/{cid}")
+def del_collection(cid: str, u=Depends(current_user)):
+    q("UPDATE items SET style=NULL, match=NULL WHERE style IN (SELECT id FROM styles WHERE collection=?)", (cid,))
+    q("DELETE FROM styles WHERE collection=?", (cid,))
+    q("UPDATE batches SET collection=NULL WHERE collection=?", (cid,))
+    q("DELETE FROM collections WHERE id=?", (cid,))
+    return {"ok": True}
+
+
+@app.get("/files/style/{sid}")
+def style_drawing(sid: int, u=Depends(current_user)):
+    r = q("SELECT drawing FROM styles WHERE id=?", (sid,), one=True)
+    if not r or not r["drawing"] or not os.path.exists(r["drawing"]):
+        raise HTTPException(404)
+    return FileResponse(r["drawing"])
 
 
 @app.get("/files/item/{iid}/{kind}")
@@ -401,13 +550,22 @@ def item_file(iid: str, kind: str, u=Depends(current_user)):
 @app.get("/api/batches/{bid}/zip")
 def batch_zip(bid: str, which: str = "ok", u=Depends(current_user)):
     states = ("ok",) if which == "ok" else ("ok", "review")
-    rows = q("SELECT * FROM items WHERE batch=? AND result IS NOT NULL", (bid,))
+    rows = q("""SELECT i.*, s.no s_no, s.name s_name, s.color s_color, s.style_number s_number FROM items i
+                LEFT JOIN styles s ON s.id=i.style WHERE i.batch=? AND i.result IS NOT NULL""", (bid,))
     buf = io.BytesIO()
     with zipfile.ZipFile(buf, "w", zipfile.ZIP_STORED) as z:
         for r in rows:
             if r["status"] in states and os.path.exists(r["result"]):
                 folder = "" if r["status"] == "ok" else "check-even/"
-                z.write(r["result"], f"{folder}{safe(r['name'])}.jpg")
+                if r["s_name"]:
+                    parts = [r["s_number"] or r["s_no"].zfill(3), r["s_name"], r["s_color"]]
+                    base = safe("_".join(p for p in parts if p).replace(" ", "-"))
+                else:
+                    base = safe(r["name"])
+                fn, k = f"{folder}{base}.jpg", 2
+                while fn in z.namelist():
+                    fn, k = f"{folder}{base}_{k}.jpg", k + 1
+                z.write(r["result"], fn)
     buf.seek(0)
     return StreamingResponse(buf, media_type="application/zip",
                              headers={"Content-Disposition": f'attachment; filename="flatlays-{bid}.zip"'})

@@ -13,6 +13,7 @@
   <nav>
     <button data-tab="new" class="active">Nieuwe batch</button>
     <button data-tab="batches">Batches</button>
+    <button data-tab="collections">Collecties</button>
     <button data-tab="library">Merkbibliotheek</button>
     <button data-tab="costs">Kosten</button>
   </nav>
@@ -36,6 +37,7 @@
     </div>
     <div class="staged" id="staged" hidden>
       <div class="row"><strong id="stagedTitle"></strong><span class="spacer"></span>
+        <label class="small">Collectie <select id="collSel"></select></label>
         <button class="btn small" id="clear">Leegmaken</button>
         <button class="btn primary" id="start">Start</button></div>
       <ul id="stagedList"></ul>
@@ -56,6 +58,31 @@
         <a class="btn small" id="zipAll">Download alles</a>
       </div>
       <div class="grid" id="items"></div>
+    </div>
+  </section>
+
+  <!-- collections -->
+  <section id="tab-collections" hidden>
+    <div id="collList">
+      <h2>Collecties</h2>
+      <p class="muted">Upload per seizoen de Excel (zoals de AW27-handover). Die Excel blijft de bron.
+        De app koppelt elke flatlay aan de juiste regel, via de mapnaam of via de tekening in kolom A.
+        Zo zie je per collectie welke styles al een goede foto hebben.</p>
+      <form class="add" id="collForm" style="grid-template-columns: 1fr auto; max-width: 520px">
+        <label>Excel van het seizoen (.xlsx)<input type="file" name="file" accept=".xlsx,.xlsm" required></label>
+        <button class="btn primary">Uploaden</button>
+      </form>
+      <div class="list" id="colls" style="margin-top:18px"></div>
+    </div>
+    <div id="collView" hidden>
+      <div class="row">
+        <button class="btn small" id="collBack">← Alle collecties</button>
+        <h2 id="cvTitle" style="margin:0 0 0 8px"></h2>
+        <span class="spacer"></span>
+        <span class="muted small" id="cvStats"></span>
+        <button class="btn small" id="collDel">Collectie verwijderen</button>
+      </div>
+      <div class="lib styles" id="styles"></div>
     </div>
   </section>
 
@@ -112,10 +139,12 @@ async function api(url, opts) {
 document.querySelectorAll('nav button').forEach(b => b.onclick = () => show(b.dataset.tab));
 function show(tab) {
   document.querySelectorAll('nav button').forEach(b => b.classList.toggle('active', b.dataset.tab === tab));
-  ['new', 'batches', 'library', 'costs'].forEach(t => $('#tab-' + t).hidden = t !== tab);
+  ['new', 'batches', 'collections', 'library', 'costs'].forEach(t => $('#tab-' + t).hidden = t !== tab);
   clearInterval(timer);
   if (tab === 'batches') current ? openBatch(current) : loadBatches();
   if (tab === 'library') loadLibrary();
+  if (tab === 'collections') loadCollections();
+  if (tab === 'new') loadCollSelect();
   if (tab === 'costs') loadCosts();
 }
 
@@ -167,6 +196,7 @@ $('#start').onclick = async () => {
   try {
     const fd = new FormData();
     staged.forEach(s => { fd.append('files', s.file, s.file.name); fd.append('paths', s.path); });
+    fd.append('collection', $('#collSel').value);
     const r = await api('/api/batches', { method: 'POST', body: fd });
     staged = []; renderStaged();
     current = r.id; show('batches');
@@ -204,8 +234,9 @@ async function openBatch(id) {
 }
 async function refresh() {
   if (!current) return;
-  const { batch, items, cost } = await api('/api/batches/' + current);
-  $('#bvTitle').textContent = batch.name;
+  const { batch, items, cost, styles, collection } = await api('/api/batches/' + current);
+  batchStyles = styles; 
+  $('#bvTitle').textContent = batch.name + (collection ? ` · ${collection.season} ${collection.name}` : '');
   $('#bvCost').textContent = 'kosten ' + usd(cost);
   const c = s => items.filter(i => i.status === s).length;
   const busy = c('queued') + c('running');
@@ -213,8 +244,10 @@ async function refresh() {
   items.forEach(it => renderCard(it));
   if (!busy) clearInterval(timer);
 }
+let batchStyles = [];
+function styleLabel(s) { return `${s.no ? s.no + '. ' : ''}${s.name}${s.color ? ' · ' + s.color : ''}`; }
 function renderCard(it) {
-  const key = it.id + it.status + it.progress;
+  const key = it.id + it.status + it.progress + it.style + it.match;
   if (cards[it.id] && cards[it.id].key === key) return;
   const labels = { ok: 'Klaar', review: 'Check even', error: 'Fout', queued: 'In de wachtrij', running: 'Bezig', paused: 'Gepauzeerd (limiet)' };
   const done = ['ok', 'review'].includes(it.status);
@@ -230,12 +263,35 @@ function renderCard(it) {
         el('strong', { textContent: it.name }),
         el('span', { className: 'chip ' + it.status, textContent: labels[it.status] || it.status }),
         el('span', { className: 'spacer' }),
-        done || it.status === 'error' || it.status === 'paused' ? el('button', { className: 'btn small', textContent: 'Opnieuw', onclick: () => retry(it.id) }) : el('span', { className: 'muted small', textContent: it.progress || '' })),
-      issues.length ? el('ul', { className: 'issues' }, ...issues.map(i => el('li', { textContent: i }))) : ''));
+        it.status === 'paused' ? el('button', { className: 'btn small', textContent: 'Opnieuw', onclick: () => retry(it.id) }) : el('span', { className: 'muted small', textContent: done ? (it.log.some(l => l.own_upload) ? 'eigen versie' : '') : (it.progress || '') })),
+      issues.length ? el('ul', { className: 'issues' }, ...issues.map(i => el('li', { textContent: i }))) : '',
+      batchStyles.length && done ? styleRow(it) : '',
+      done || it.status === 'error' ? actionsRow(it) : ''));
   if (cards[it.id]) cards[it.id].node.replaceWith(card); else $('#items').append(card);
   cards[it.id] = { key, node: card };
 }
-async function retry(id) { await api(`/api/items/${id}/retry`, { method: 'POST' }); clearInterval(timer); await refresh(); timer = setInterval(refresh, 4000); }
+function styleRow(it) {
+  const sel = el('select', { onchange: async () => { const fd = new FormData(); fd.append('style', sel.value);
+    await api(`/api/items/${it.id}/style`, { method: 'POST', body: fd }); refresh(); } },
+    el('option', { value: '', textContent: it.progress === 'koppelen aan Excel' ? 'Koppelen…' : '— niet gekoppeld —' }),
+    ...batchStyles.map(s => el('option', { value: s.id, textContent: styleLabel(s), selected: s.id === it.style })));
+  const how = { naam: 'via mapnaam', tekening: 'via tekening', twijfel: 'twijfel, check even', hand: 'met de hand' }[it.match] || '';
+  return el('div', { className: 'stylerow' }, el('span', { className: 'small muted', textContent: 'Excel-regel' }), sel,
+    how ? el('span', { className: 'chip ' + (it.match === 'twijfel' ? 'review' : ''), textContent: how }) : '');
+}
+function actionsRow(it) {
+  const note = el('input', { type: 'text', placeholder: 'Opmerking, bijv. "label klopt niet"', value: it.note || '' });
+  const file = el('input', { type: 'file', accept: 'image/*,.psd,.heic', hidden: true, onchange: async () => {
+    const fd = new FormData(); fd.append('file', file.files[0]);
+    try { await api(`/api/items/${it.id}/upload`, { method: 'POST', body: fd }); refresh(); } catch (e) { alert(e.message); } } });
+  return el('div', { className: 'actions' },
+    el('div', { className: 'row' }, note, el('button', { className: 'btn small', textContent: 'Opnieuw', onclick: () => retry(it.id, note.value) })),
+    el('div', { className: 'row' },
+      el('a', { className: 'btn small', textContent: 'Download voor Photoshop', href: `/files/item/${it.id}/result`, download: `${it.name}.jpg` }),
+      el('label', { className: 'btn small' }, 'Eigen versie uploaden', file)));
+}
+async function retry(id, note = '') { const fd = new FormData(); fd.append('note', note);
+  await api(`/api/items/${id}/retry`, { method: 'POST', body: fd }); clearInterval(timer); await refresh(); timer = setInterval(refresh, 4000); }
 function zoom(src) { const lb = el('div', { className: 'lightbox', onclick: () => lb.remove() }, el('img', { src })); document.body.append(lb); }
 
 // ---- library
@@ -253,6 +309,52 @@ $('#libForm').addEventListener('submit', async e => {
   try { await api('/api/library', { method: 'POST', body: new FormData(e.target) }); e.target.reset(); loadLibrary(); }
   catch (err) { alert(err.message); }
 });
+
+// ---- collections
+let currentColl = null;
+async function loadCollSelect() {
+  const rows = await api('/api/collections');
+  $('#collSel').replaceChildren(el('option', { value: '', textContent: 'Geen (alleen foto’s)' }),
+    ...rows.map((c, i) => el('option', { value: c.id, textContent: `${c.season} · ${c.name}`, selected: i === 0 })));
+}
+async function loadCollections() {
+  $('#collView').hidden = true; $('#collList').hidden = false;
+  const rows = await api('/api/collections');
+  $('#colls').replaceChildren(...(rows.length ? rows.map(c => el('div', { className: 'batch', onclick: () => openColl(c.id) },
+    el('strong', { textContent: `${c.season} · ${c.name}` }), el('span', { className: 'muted small', textContent: c.filename }),
+    el('span', { className: 'spacer' }), el('span', { className: 'small', textContent: `${c.done} van ${c.styles} styles hebben een foto` }),
+    el('div', { className: 'bar' }, el('i', { style: `width:${c.styles ? 100 * c.done / c.styles : 0}%` })))) :
+    [el('p', { className: 'muted', textContent: 'Nog geen collecties.' })]));
+}
+async function openColl(id) {
+  currentColl = id; history.replaceState(null, '', '#collection=' + id);
+  const { collection, styles } = await api('/api/collections/' + id);
+  $('#collList').hidden = true; $('#collView').hidden = false;
+  $('#cvTitle').textContent = `${collection.season} · ${collection.name}`;
+  const done = styles.filter(s => s.items.some(i => i.status === 'ok')).length;
+  $('#cvStats').textContent = `${done} van ${styles.length} styles hebben een goedgekeurde foto`;
+  $('#styles').replaceChildren(...styles.map(s => {
+    const ok = s.items.find(i => i.status === 'ok'), any = ok || s.items[0];
+    return el('div', { className: 'card' + (ok ? '' : ' missing') },
+      el('div', { className: 'pair' },
+        el('div', {}, s.drawing ? el('img', { src: `/files/style/${s.id}`, loading: 'lazy' }) : ''),
+        el('div', {}, any ? el('img', { src: `/files/item/${any.id}/result`, loading: 'lazy', onclick: e => zoom(e.target.src) }) : el('span', { className: 'muted small', textContent: 'nog geen foto' }))),
+      el('div', { className: 'meta' }, el('strong', { textContent: styleLabel(s) }),
+        el('div', { className: 'muted small', textContent: s.category + (s.items.length > 1 ? ` · ${s.items.length} foto's` : '') + (any && !ok ? ' · check even' : '') })));
+  }));
+}
+$('#collBack').onclick = () => { currentColl = null; history.replaceState(null, '', location.pathname); loadCollections(); };
+$('#collDel').onclick = async () => {
+  if (!confirm('Deze collectie verwijderen? De foto’s blijven bestaan, alleen de koppeling verdwijnt.')) return;
+  await api('/api/collections/' + currentColl, { method: 'DELETE' }); $('#collBack').onclick();
+};
+$('#collForm').addEventListener('submit', async e => {
+  e.preventDefault(); const b = e.target.querySelector('button'); b.disabled = true; b.textContent = 'Inlezen…';
+  try { const r = await api('/api/collections', { method: 'POST', body: new FormData(e.target) }); e.target.reset(); openColl(r.id); }
+  catch (err) { alert(err.message); }
+  b.disabled = false; b.textContent = 'Uploaden';
+});
+loadCollSelect();
 
 api('/api/me').then(u => $('#who').textContent = u.email);
 
@@ -284,7 +386,8 @@ $('#limitForm').addEventListener('submit', async e => {
 loadMeter(); setInterval(loadMeter, 15000);
 // deep links: #batch=<id> opens a batch, #library opens the library
 if (location.hash.startsWith('#batch=')) { current = location.hash.slice(7); show('batches'); }
-else if (['#library', '#costs'].includes(location.hash)) show(location.hash.slice(1));
+else if (location.hash.startsWith('#collection=')) { show('collections'); openColl(location.hash.slice(12)); }
+else if (['#library', '#costs', '#collections'].includes(location.hash)) show(location.hash.slice(1));
 </script>
 </body>
 </html>

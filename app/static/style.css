@@ -88,3 +88,18 @@ nav button.active { background: var(--ink); color: var(--bg); }
 .chip.ok { background: #E4EBE3; color: var(--green); }
 .login-box img { height: 30px; margin: 0 auto 18px; display: block; }
 .login-box .label { font-family: var(--mono); font-size: 11px; letter-spacing: .12em; color: var(--muted); text-transform: uppercase; }
+
+/* collections + item actions */
+select { font: inherit; font-size: 13px; padding: 6px 8px; border: 1px solid var(--line); border-radius: 2px; background: var(--card); color: var(--ink); max-width: 100%; }
+.stylerow { display: flex; gap: 8px; align-items: center; margin-top: 10px; flex-wrap: wrap; }
+.stylerow select { flex: 1; min-width: 160px; }
+.actions { display: grid; gap: 8px; margin-top: 10px; padding-top: 10px; border-top: 1px solid var(--line); }
+.actions input[type=text] { flex: 1; min-width: 140px; font-size: 13px; padding: 6px 8px; }
+.lib.styles { grid-template-columns: repeat(auto-fill, minmax(260px, 1fr)); }
+.styles .pair div { aspect-ratio: 1; background: var(--card); }
+.styles .pair img { object-fit: contain; }
+.styles .card.missing { opacity: .55; }
+nav button, .meter { white-space: nowrap; }
+header { gap: 14px; padding: 14px 20px; }
+nav button { padding: 7px 9px; }
+@media (max-width: 1300px) { header .who { display: none; } }

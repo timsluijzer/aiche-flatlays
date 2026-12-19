@@ -28,7 +28,7 @@ except ImportError:  # pragma: no cover
     pass
 
 API = "https://generativelanguage.googleapis.com/v1beta/models"
-IMAGE_MODEL = os.environ.get("IMAGE_MODEL", "gemini-3-pro-image")
+IMAGE_MODEL = os.environ.get("IMAGE_MODEL", "gemini-nano-banana-3")
 VISION_MODEL = os.environ.get("VISION_MODEL", "gemini-3.1-pro-preview")
 BRAND = os.environ.get("BRAND_NAME", "AICHE")  # helps the checker read stylised letters, never sent to the generator
 
@@ -38,6 +38,8 @@ BRAND = os.environ.get("BRAND_NAME", "AICHE")  # helps the checker read stylised
 PRICES = {
     "gemini-3-pro-image": {"in": 2.0, "text_out": 12.0, "image_out": 120.0},
     "gemini-3.1-pro-preview": {"in": 2.0, "text_out": 12.0, "image_out": 12.0},
+    # Nano Banana 3: ~$0.05 per 2K image
+    "gemini-nano-banana-3": {"in": 0.5, "text_out": 3.0, "image_out": 45.0},
 }
 DEFAULT_PRICE = {"in": 2.0, "text_out": 12.0, "image_out": 120.0}
 _ctx = threading.local()
@@ -419,7 +421,8 @@ def finish(im):
 
 # ---------------------------------------------------------------- orchestration
 
-def process_item(main_path, closeup_paths, refs, library, workdir, tries=3, progress=lambda msg: None, item_id=None):
+def process_item(main_path, closeup_paths, refs, library, workdir, tries=3, progress=lambda msg: None, item_id=None,
+                 note=""):
     """Returns dict(status='ok'|'review', result=path, log=[...])."""
     os.makedirs(workdir, exist_ok=True)
     _ctx.item = item_id
@@ -430,7 +433,8 @@ def process_item(main_path, closeup_paths, refs, library, workdir, tries=3, prog
         c = load(p)
         c.thumbnail((1024, 1024))
         details.append(("extra close-up supplied by the user", c))
-    log, extra, attempts = [], "", []
+    log, attempts = [], []
+    extra = ("Instruction from the team: " + note) if note else ""
     for t in range(1, tries + 1):
         try:
             progress(f"poging {t}: genereren")
@@ -453,7 +457,8 @@ def process_item(main_path, closeup_paths, refs, library, workdir, tries=3, prog
             out = os.path.join(workdir, "result.jpg")
             finish(fixed).save(out, quality=95)
             return {"status": "ok", "result": out, "log": log}
-        extra = verdict.get("fix_instruction", "")
+        extra = "\n".join(x for x in [("Instruction from the team: " + note) if note else "",
+                                        verdict.get("fix_instruction", "")] if x)
     if not attempts:
         return {"status": "error", "result": None, "log": log}
     _, t, best = min(attempts, key=lambda a: (a[0], a[1]))

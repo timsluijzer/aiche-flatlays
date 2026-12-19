@@ -507,6 +507,8 @@ def fix_labels(orig, gen, library):
             continue
         # preferred: let the image model redraw just the label at large scale, from the real label
         new = _redraw(B, flat, qb)
+        if new is None:
+            new = _redraw(B, flat, qb)  # the model varies: one more try before falling back
         if new is not None:
             B = new
             log.append(f"{name}: redrawn from {source}")
@@ -620,7 +622,7 @@ def process_item(main_path, closeup_paths, refs, library, workdir, tries=3, prog
             fixed, lab = fix_labels(orig, gen, library)
             fixed.save(os.path.join(workdir, f"try{t}.png"))
             progress(f"poging {t}: controleren")
-            replaced = [l.split(":")[0] for l in lab if "replaced from" in l]
+            replaced = [l.split(":")[0] for l in lab if "replaced from" in l or "redrawn from" in l]
             verdict = check(orig, fixed, details, library, replaced)
         except BudgetExceeded:
             raise

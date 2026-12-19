@@ -23,7 +23,7 @@ from . import collection, pipeline
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 DATA = os.environ.get("DATA_DIR", os.path.join(HERE, "..", "data"))
-WORKERS = int(os.environ.get("WORKERS", "8"))
+WORKERS = int(os.environ.get("WORKERS", "3"))  # each item holds several full-size images in memory
 TRIES = int(os.environ.get("TRIES", "3"))
 SECRET = os.environ.get("SECRET_KEY") or secrets.token_hex(32)
 IMG_EXT = (".jpg", ".jpeg", ".png", ".webp", ".heic", ".heif")
@@ -615,6 +615,15 @@ def batch_zip(bid: str, which: str = "ok", u=Depends(current_user)):
                              headers={"Content-Disposition": f'attachment; filename="flatlays-{bid}.zip"'})
 
 
-# resume work that was interrupted by a restart
-for r in q("SELECT id FROM items WHERE status IN ('queued','running')"):
+# resume work that was interrupted by a restart, but not forever: an item that was running during
+# several restarts may be what brings the server down
+q("CREATE TABLE IF NOT EXISTS resumes (item TEXT PRIMARY KEY, n INTEGER)")
+for r in q("SELECT id, status FROM items WHERE status IN ('queued','running')"):
+    if r["status"] == "running":
+        q("INSERT INTO resumes VALUES (?,1) ON CONFLICT(item) DO UPDATE SET n=n+1", (r["id"],))
+        n = q("SELECT n FROM resumes WHERE item=?", (r["id"],), one=True)["n"]
+        if n > 2:
+            q("UPDATE items SET status='error', progress='server herstartte steeds tijdens dit item; probeer opnieuw' WHERE id=?",
+              (r["id"],))
+            continue
     pool.submit(run_item, r["id"])

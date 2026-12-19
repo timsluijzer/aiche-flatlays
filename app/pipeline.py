@@ -378,30 +378,30 @@ def _paste(B, flat, qb):
     src_q = np.float32([[0, 0], [wa, 0], [wa, ha], [0, ha]])
     c = qb.mean(0)
     qi = (c + (qb - c) * (1 - 2 * t / max(1, min(ha + 2 * t, wa + 2 * t)))).astype(np.float32)
-    M = cv2.getPerspectiveTransform(src_q, qi)
     h, w = B.shape[:2]
-    ink_w = cv2.warpPerspective(ink, M, (w, h), flags=cv2.INTER_CUBIC, borderValue=(1, 1, 1))
-    mask = cv2.warpPerspective(np.full((ha, wa), 255, np.uint8), M, (w, h))
-    m = mask > 200
+    # work only in the label's own box: full-size float copies of the photo cost too much memory
+    x0, y0 = np.floor(qb.min(0)).astype(int) - 3
+    x1, y1 = np.ceil(qb.max(0)).astype(int) + 4
+    x0, y0, x1, y1 = max(0, x0), max(0, y0), min(w, x1), min(h, y1)
+    M = cv2.getPerspectiveTransform(src_q, (qi - np.float32([x0, y0])).astype(np.float32))
+    rw, rh = x1 - x0, y1 - y0
+    ink_w = cv2.warpPerspective(ink.astype(np.float32), M, (rw, rh), flags=cv2.INTER_CUBIC, borderValue=(1, 1, 1))
+    m = cv2.warpPerspective(np.full((ha, wa), 255, np.uint8), M, (rw, rh)) > 200
     if m.sum() < 50:
         return B, False
-    # blank paper of the generated label, only inside the label
-    x0, y0 = np.floor(qb.min(0)).astype(int)
-    x1, y1 = np.ceil(qb.max(0)).astype(int)
-    x0, y0, x1, y1 = max(0, x0), max(0, y0), min(w, x1 + 1), min(h, y1 + 1)
-    lab = np.zeros((h, w), np.uint8)
-    cv2.fillConvexPoly(lab, np.round(qb).astype(np.int32), 255)
+    lab = np.zeros((y1 - y0, x1 - x0), np.uint8)
+    cv2.fillConvexPoly(lab, np.round(qb - np.float32([x0, y0])).astype(np.int32), 255)
     lab = cv2.erode(lab, np.ones((3, 3), np.uint8))
-    region = B[y0:y1, x0:x1]
-    paper = B.astype(np.float32).copy()
-    paper[y0:y1, x0:x1] = _paper(region, int(min(wb, hb) * 0.25)).astype(np.float32)
-    out = B.astype(np.float32)
+    region = B[y0:y1, x0:x1].astype(np.float32)
+    paper = _paper(B[y0:y1, x0:x1], int(min(wb, hb) * 0.25)).astype(np.float32)
     inside = (lab > 0)[..., None]
-    out = np.where(inside, paper, out)          # AI text gone
-    out = np.where(m[..., None], out * ink_w, out)  # real text on
+    out = np.where(inside, paper, region)                                     # AI text gone
+    out = np.where(m[..., None], out * ink_w, out)                            # real text on
     a = cv2.GaussianBlur(lab, (3, 3), 0).astype(np.float32)[..., None] / 255
-    out = out * a + B.astype(np.float32) * (1 - a)
-    return np.clip(out, 0, 255).astype(np.uint8), True
+    out = out * a + region * (1 - a)
+    res = B.copy()
+    res[y0:y1, x0:x1] = np.clip(out, 0, 255).astype(np.uint8)
+    return res, True
 
 
 REDRAW_PROMPT = """IMAGE 1 is a close crop of a studio product photo showing a sewn-on label or patch on a garment.

@@ -281,6 +281,40 @@ def _quad(img, rect, min_fill=0.15):
     return _order(quad) + np.array([x0, y0], np.float32)
 
 
+def _find_label(img, box):
+    """The model's box is often off by a label's width. Look around it for light, colourless, label-sized blobs
+    that lie fully inside the search area, and take the one closest to the box in position and size."""
+    h, w = img.shape[:2]
+    bx0, by0, bx1, by1 = box_px(box, w, h)
+    bw, bh = max(1, bx1 - bx0), max(1, by1 - by0)
+    x0, y0, x1, y1 = box_px(box, w, h, grow=1.5)
+    sub = img[y0:y1, x0:x1]
+    if sub.size == 0:
+        return None
+    hsv = cv2.cvtColor(sub, cv2.COLOR_RGB2HSV)
+    g = np.clip(hsv[..., 2].astype(np.int16) - 1.5 * hsv[..., 1].astype(np.int16), 0, 255).astype(np.uint8)
+    _, th = cv2.threshold(cv2.GaussianBlur(g, (5, 5), 0), 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
+    th = cv2.morphologyEx(th, cv2.MORPH_CLOSE, np.ones((5, 5), np.uint8))
+    cs, _ = cv2.findContours(th, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    best, score = None, 1e9
+    cxb, cyb = (bx0 + bx1) / 2 - x0, (by0 + by1) / 2 - y0
+    for c in cs:
+        a = cv2.contourArea(c)
+        if not 0.25 * bw * bh < a < 3 * bw * bh:
+            continue
+        x, y, cw, ch = cv2.boundingRect(c)
+        if x <= 1 or y <= 1 or x + cw >= sub.shape[1] - 1 or y + ch >= sub.shape[0] - 1:
+            continue  # cut off by the search area: not a whole label (or the background)
+        if a < 0.75 * cw * ch:
+            continue  # not rectangular
+        d = np.hypot(x + cw / 2 - cxb, y + ch / 2 - cyb) / max(bw, bh) + abs(np.log(a / (bw * bh)))
+        if d < score:
+            best, score = (x0 + x - 4, y0 + y - 4, x0 + x + cw + 4, y0 + y + ch + 4), d
+    if best is None or score > 2.5:
+        return None
+    return _quad(img, (max(0, best[0]), max(0, best[1]), min(w, best[2]), min(h, best[3])))
+
+
 def _same_shape(flat, qb, tol=0.2):
     ra = max(flat.shape[:2]) / max(1, min(flat.shape[:2]))
     wb, hb = np.linalg.norm(qb[0] - qb[1]), np.linalg.norm(qb[0] - qb[3])
@@ -452,6 +486,9 @@ def _redraw(B, flat, qb):
     return outB
 
 
+LIB_MISS = "library label not placed"
+
+
 def fix_labels(orig, gen, library):
     lib_txt = ""
     parts = [{"text": "IMAGE A:"}, img_part(orig), {"text": "IMAGE B:"}, img_part(gen)]
@@ -468,31 +505,23 @@ def fix_labels(orig, gen, library):
     log = []
     for L in labels:
         name = L.get("name", "label")
+        lib_i = L.get("library")
+        is_lib = isinstance(lib_i, int) and 1 <= lib_i <= len(library)
+        miss = " [" + LIB_MISS + "]" if is_lib else ""
         box_b = get_box(L, "box_b", "box_2d_b")
         if not box_b:
             continue
-        qb = _quad(B, box_px(box_b, B.shape[1], B.shape[0], grow=0.25))
+        qb = _find_label(B, box_b)
         if qb is None:
-            log.append(f"{name}: corners not found")
-            continue
-        # the found corners must agree with the model's box, else we would paste in the wrong place
-        bx0, by0, bx1, by1 = box_px(box_b, B.shape[1], B.shape[0])
-        box_area = max(1, (bx1 - bx0) * (by1 - by0))
-        q_area = cv2.contourArea(qb.reshape(-1, 1, 2))
-        cx, cy = qb[:, 0].mean(), qb[:, 1].mean()
-        if not (0.4 < q_area / box_area < 2.2 and bx0 <= cx <= bx1 and by0 <= cy <= by1):
-            log.append(f"{name}: kept AI version (label outline unclear)")
+            log.append(f"{name}: kept AI version (label outline unclear){miss}")
             continue
         flat = None
-        lib_i = L.get("library")
-        if isinstance(lib_i, int) and 1 <= lib_i <= len(library):
+        if is_lib:
             li = np.asarray(library[lib_i - 1]["image"])
             ql = _quad(li, (0, 0, li.shape[1], li.shape[0]), min_fill=0.15)
             if ql is not None:
-                cand = _rectify(li, ql)
-                if _same_shape(cand, qb):
-                    flat = cand
-                    source = "brand library"
+                flat = _rectify(li, ql)  # the redraw adapts to the label's shape; the paste fallback checks it
+                source = "brand library"
         else:
             box_a = get_box(L, "box_a", "box_2d_a")
             if box_a:
@@ -503,7 +532,7 @@ def fix_labels(orig, gen, library):
                         flat = cand
                         source = "original photo"
         if flat is None:
-            log.append(f"{name}: kept AI version (no clean source)")
+            log.append(f"{name}: kept AI version (no clean source){miss}")
             continue
         # preferred: let the image model redraw just the label at large scale, from the real label
         new = _redraw(B, flat, qb)
@@ -513,8 +542,10 @@ def fix_labels(orig, gen, library):
             B = new
             log.append(f"{name}: redrawn from {source}")
             continue
-        B, ok = _paste(B, flat, qb)
-        log.append(f"{name}: replaced from {source}" if ok else f"{name}: too small to replace")
+        ok = False
+        if _same_shape(flat, qb):
+            B, ok = _paste(B, flat, qb)
+        log.append(f"{name}: replaced from {source}" if ok else f"{name}: could not be replaced{miss}")
     return Image.fromarray(B), log
 
 
@@ -624,6 +655,11 @@ def process_item(main_path, closeup_paths, refs, library, workdir, tries=3, prog
             progress(f"poging {t}: controleren")
             replaced = [l.split(":")[0] for l in lab if "replaced from" in l or "redrawn from" in l]
             verdict = check(orig, fixed, details, library, replaced)
+            if any(LIB_MISS in l for l in lab):
+                # a label we have a real scan of must be the real one, never the AI's version
+                verdict["pass"] = False
+                verdict["issues"] = list(verdict.get("issues") or []) + [
+                    "Het label uit de merkbibliotheek kon niet worden geplaatst."]
         except BudgetExceeded:
             raise
         except Exception as e:

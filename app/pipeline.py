@@ -247,11 +247,20 @@ def _order(pts):
 def _quad(img, rect, min_fill=0.15):
     """Corners of the brightest rectangular blob (a light label) inside rect."""
     x0, y0, x1, y1 = rect
-    g = cv2.cvtColor(img[y0:y1, x0:x1], cv2.COLOR_RGB2GRAY)
-    if g.size == 0:
+    sub = img[y0:y1, x0:x1]
+    if sub.size == 0:
         return None
+    # labels are light AND colourless; beige or patterned fabric is light but coloured
+    hsv = cv2.cvtColor(sub, cv2.COLOR_RGB2HSV)
+    g = np.clip(hsv[..., 2].astype(np.int16) - 1.5 * hsv[..., 1].astype(np.int16), 0, 255).astype(np.uint8)
     _, th = cv2.threshold(cv2.GaussianBlur(g, (5, 5), 0), 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
-    th = cv2.morphologyEx(th, cv2.MORPH_CLOSE, np.ones((7, 7), np.uint8))
+    k = max(7, int(min(g.shape) * 0.02) | 1)
+    th = cv2.morphologyEx(th, cv2.MORPH_OPEN, np.ones((k, k), np.uint8))  # cut thin bridges to the fabric
+    th = cv2.morphologyEx(th, cv2.MORPH_CLOSE, np.ones((k, k), np.uint8))
+    # fill the holes left by the print so the label is one solid blob
+    cs0, _ = cv2.findContours(th, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    th = np.zeros_like(th)
+    cv2.drawContours(th, cs0, -1, 255, -1)
     cs, _ = cv2.findContours(th, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
     if not cs:
         return None
@@ -309,21 +318,27 @@ def _paste(B, flat, qb):
     ha, wa = flat.shape[:2]
     if min(ha, wa) < 6:
         return B, False
-    f = flat.astype(np.float32)
-    ink = np.clip(f / (_paper(flat, int(min(ha, wa) * 0.2)).astype(np.float32) + 1), 0, 1)  # 1 = paper, <1 = print
-    # anything dark touching the edge of the crop is fabric, not print: drop it
-    g = cv2.cvtColor(flat, cv2.COLOR_RGB2GRAY)
-    _, light = cv2.threshold(cv2.GaussianBlur(g, (5, 5), 0), 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
-    dark = (255 - light).copy()
+    # the print is black/dark thread: dark AND colourless. Coloured pixels (fabric showing at the edge) are not print.
+    hsv = cv2.cvtColor(flat, cv2.COLOR_RGB2HSV).astype(np.float32)
+    v, sat = hsv[..., 2], hsv[..., 1] / 255
+    paper_v = _paper(flat, int(min(ha, wa) * 0.2))
+    paper_v = cv2.cvtColor(paper_v, cv2.COLOR_RGB2HSV)[..., 2].astype(np.float32) + 1
+    dark = np.clip(1 - v / paper_v, 0, 1) * np.clip(1 - (sat - 0.12) / 0.25, 0, 1)
+    # anything dark touching the edge of the crop is fabric or shadow, not print: drop it
+    seed = ((dark > 0.25).astype(np.uint8) * 255)
     edge = np.zeros((ha + 2, wa + 2), np.uint8)
     for x, y in [(x, 0) for x in range(wa)] + [(x, ha - 1) for x in range(wa)] + \
                 [(0, y) for y in range(ha)] + [(wa - 1, y) for y in range(ha)]:
-        if dark[y, x] == 255 and edge[y + 1, x + 1] == 0:
-            cv2.floodFill(dark, edge, (x, y), 128)
-    fabric = cv2.dilate((dark == 128).astype(np.uint8), np.ones((3, 3), np.uint8)) > 0
+        if seed[y, x] == 255 and edge[y + 1, x + 1] == 0:
+            cv2.floodFill(seed, edge, (x, y), 128)
+    fabric = cv2.dilate((seed == 128).astype(np.uint8), np.ones((3, 3), np.uint8)) > 0
     if fabric.mean() > 0.2:  # the crop is not the label itself: better no paste than a wrong one
         return B, False
-    ink[fabric] = 1
+    dark[fabric] = 0
+    coloured = sat > 0.3
+    dark[coloured] = 0
+    dark = np.clip((dark - 0.15) / 0.85, 0, 1)  # weave texture of the paper is not print
+    ink = np.repeat((1 - dark)[..., None], 3, axis=2)
     ink = ink ** 1.3  # phone photos are soft; restore the print's contrast
     # map the trimmed source onto the same trimmed area of B's label
     src_q = np.float32([[0, 0], [wa, 0], [wa, ha], [0, ha]])

@@ -96,7 +96,7 @@ def call(model, parts, config, retries=4):
     return d
 
 
-def _call(model, parts, config, retries=4):
+def _call(model, parts, config, retries=6):
     body = json.dumps({"contents": [{"role": "user", "parts": parts}], "generationConfig": config}).encode()
     for attempt in range(retries):
         req = urllib.request.Request(f"{API}/{model}:generateContent", data=body,
@@ -107,8 +107,11 @@ def _call(model, parts, config, retries=4):
         except urllib.error.HTTPError as e:
             msg = e.read().decode(errors="replace")[:500]
             if e.code in (429, 500, 502, 503, 504) and attempt < retries - 1:
-                time.sleep(5 * 2 ** attempt)
+                # 429 is Google's per-minute limit: wait it out instead of failing the item
+                time.sleep(min(120, (15 if e.code == 429 else 5) * 2 ** attempt))
                 continue
+            if e.code == 429:
+                raise RuntimeError("Google-limiet bereikt (te veel verzoeken tegelijk). Probeer het over een paar minuten opnieuw.") from None
             raise RuntimeError(f"Gemini {e.code}: {msg}") from None
         except (urllib.error.URLError, TimeoutError):
             if attempt < retries - 1:

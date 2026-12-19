@@ -355,6 +355,88 @@ def _paste(B, flat, qb):
     return np.clip(out, 0, 255).astype(np.uint8), True
 
 
+REDRAW_PROMPT = """IMAGE 1 is a close crop of a studio product photo showing a sewn-on label or patch on a garment.
+IMAGE 2 is a photo of the REAL label. Redraw only the label in IMAGE 1 so its woven/printed text, logo, icons and
+stitched border are exactly those of IMAGE 2: the same words, spelling, letter case, typeface, letter shapes, positions
+and proportions. Do not add or invent any text.
+Keep the label's position, size, outline, natural slight fabric curvature, lighting and shadow, and keep the garment
+fabric around it exactly as in IMAGE 1. The text must be crisp and readable, woven into the label. Output the same crop."""
+
+SAME_TEXT_PROMPT = """IMAGE 1 shows a label on a garment, IMAGE 2 is the real label.
+Do they show exactly the same text, logo and layout (same words, spelling, line breaks, relative positions)?
+Ignore lighting, colour and photo quality. Return ONLY JSON: {"same": true/false, "difference": "..."}"""
+
+ASPECTS = {"1:1": 1.0, "4:3": 4 / 3, "3:4": 3 / 4, "3:2": 1.5, "2:3": 2 / 3, "16:9": 16 / 9, "9:16": 9 / 16}
+
+
+def _redraw(B, flat, qb):
+    """Crop around the label, have the image model redraw it from the real label at large scale, map the
+    redrawn label back onto the exact label corners and verify its text. Returns the new image or None."""
+    h, w = B.shape[:2]
+    lw, lh = np.ptp(qb[:, 0]), np.ptp(qb[:, 1])
+    if min(lw, lh) < 12:
+        return None
+    ar_name = min(ASPECTS, key=lambda k: abs(np.log(ASPECTS[k] * lh / max(lw, 1))))
+    ar = ASPECTS[ar_name]
+    cw = max(lw, lh * ar) * 2.2
+    ch = cw / ar
+    cx, cy = qb.mean(0)
+    x0, y0 = int(max(0, cx - cw / 2)), int(max(0, cy - ch / 2))
+    x1, y1 = int(min(w, x0 + cw)), int(min(h, y0 + ch))
+    crop = Image.fromarray(B[y0:y1, x0:x1])
+    up = crop.resize((crop.width * 4, crop.height * 4), Image.LANCZOS)
+    ref = Image.fromarray(flat)
+    if max(ref.size) < 800:
+        k = 800 / max(ref.size)
+        ref = ref.resize((int(ref.width * k), int(ref.height * k)), Image.LANCZOS)
+    try:
+        d = call(IMAGE_MODEL, [{"text": "IMAGE 1:"}, img_part(up, 1024), {"text": "IMAGE 2:"}, img_part(ref, 1024),
+                               {"text": REDRAW_PROMPT}],
+                 {"responseModalities": ["IMAGE"], "imageConfig": {"aspectRatio": ar_name, "imageSize": "1K"}})
+        out = None
+        for p in d["candidates"][0]["content"]["parts"]:
+            data = p.get("inlineData") or p.get("inline_data")
+            if data:
+                out = Image.open(io.BytesIO(base64.b64decode(data["data"]))).convert("RGB")
+        if out is None:
+            return None
+    except BudgetExceeded:
+        raise
+    except Exception:
+        return None
+    R = np.asarray(out.resize((crop.width * 4, crop.height * 4), Image.LANCZOS))
+    # where is the label in the redrawn crop? map its corners exactly onto the label in B
+    qr = _quad(R, (0, 0, R.shape[1], R.shape[0]), min_fill=0.03)
+    if qr is None:
+        return None
+    qb_local = (qb - np.float32([x0, y0])) * 4
+    if not _same_shape(_rectify(R, qr), qb_local, tol=0.25):
+        return None
+    big = np.asarray(up)
+    M = cv2.getPerspectiveTransform(qr, qb_local.astype(np.float32))
+    warped = cv2.warpPerspective(R, M, (big.shape[1], big.shape[0]), flags=cv2.INTER_CUBIC)
+    mask = np.zeros(big.shape[:2], np.uint8)
+    cv2.fillConvexPoly(mask, np.round(qb_local).astype(np.int32), 255)
+    mask = cv2.dilate(mask, np.ones((9, 9), np.uint8))  # include the label edge and its little shadow
+    a = cv2.GaussianBlur(mask, (0, 0), 3).astype(np.float32)[..., None] / 255
+    merged = (warped * a + big * (1 - a)).astype(np.uint8)
+    small = np.asarray(Image.fromarray(merged).resize((crop.width, crop.height), Image.LANCZOS))
+    # verify the text before accepting it
+    try:
+        v = call_json([{"text": "IMAGE 1:"}, img_part(Image.fromarray(merged), 1024),
+                       {"text": "IMAGE 2:"}, img_part(ref, 1024), {"text": SAME_TEXT_PROMPT}])
+        v = v[0] if isinstance(v, list) else v
+        if not v.get("same"):
+            return None
+    except BudgetExceeded:
+        raise
+    except Exception:
+        return None
+    outB = B.copy()
+    outB[y0:y1, x0:x1] = small
+    return outB
+
+
 def fix_labels(orig, gen, library):
     lib_txt = ""
     parts = [{"text": "IMAGE A:"}, img_part(orig), {"text": "IMAGE B:"}, img_part(gen)]
@@ -407,6 +489,12 @@ def fix_labels(orig, gen, library):
                         source = "original photo"
         if flat is None:
             log.append(f"{name}: kept AI version (no clean source)")
+            continue
+        # preferred: let the image model redraw just the label at large scale, from the real label
+        new = _redraw(B, flat, qb)
+        if new is not None:
+            B = new
+            log.append(f"{name}: redrawn from {source}")
             continue
         B, ok = _paste(B, flat, qb)
         log.append(f"{name}: replaced from {source}" if ok else f"{name}: too small to replace")

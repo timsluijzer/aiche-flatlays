@@ -331,6 +331,14 @@ def run_item(item_id, sides=("front", "back")):
                 progress=lambda m, side=side: setp(("achterkant: " if side == "back" else ("voorkant: " if it["back"] else "")) + m),
                 item_id=item_id, note=it["note"] or "", side=side, pair_path=pair)
             log += [dict(l, side=side) for l in res["log"]]
+            # the volume is small: keep only the finished photo, not every attempt
+            sdir = os.path.join(work, side)
+            for f in os.listdir(sdir) if os.path.isdir(sdir) else []:
+                if os.path.join(sdir, f) != res["result"]:
+                    try:
+                        os.remove(os.path.join(sdir, f))
+                    except OSError:
+                        pass
             col, st = ("result", "st_front") if side == "front" else ("result_back", "st_back")
             q(f"UPDATE items SET {col}=?, {st}=?, log=? WHERE id=?", (res["result"], res["status"], json.dumps(log), item_id))
             it = q("SELECT * FROM items WHERE id=?", (item_id,), one=True)
@@ -614,6 +622,21 @@ def batch_zip(bid: str, which: str = "ok", u=Depends(current_user)):
     return StreamingResponse(buf, media_type="application/zip",
                              headers={"Content-Disposition": f'attachment; filename="flatlays-{bid}.zip"'})
 
+
+# free space taken by attempt files of earlier versions (only the result is ever shown)
+_keep = {r["result"] for r in q("SELECT result FROM items WHERE result IS NOT NULL")} | \
+        {r["result_back"] for r in q("SELECT result_back FROM items WHERE result_back IS NOT NULL")}
+_busy = {r["id"] for r in q("SELECT id FROM items WHERE status IN ('queued','running')")}
+for _root, _dirs, _files in os.walk(os.path.join(DATA, "work")):
+    if any(b in _root for b in _busy):
+        continue
+    for _f in _files:
+        _p = os.path.join(_root, _f)
+        if _f.startswith("try") and _p not in _keep:
+            try:
+                os.remove(_p)
+            except OSError:
+                pass
 
 # resume work that was interrupted by a restart, but not forever: an item that was running during
 # several restarts may be what brings the server down

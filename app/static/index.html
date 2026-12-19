@@ -13,7 +13,9 @@
     <button data-tab="new" class="active">Nieuwe batch</button>
     <button data-tab="batches">Batches</button>
     <button data-tab="library">Merkbibliotheek</button>
+    <button data-tab="costs">Kosten</button>
   </nav>
+  <button class="meter" id="meter" title="Uitgaven deze maand"><span id="meterText">…</span><span class="bar"><i id="meterBar"></i></span></button>
   <span class="who" id="who"></span>
   <form method="post" action="/logout"><button class="btn small">Uitloggen</button></form>
 </header>
@@ -48,11 +50,31 @@
         <h2 id="bvTitle" style="margin:0 0 0 8px"></h2>
         <span class="spacer"></span>
         <span class="muted small" id="bvStats"></span>
+        <span class="muted small" id="bvCost"></span>
         <a class="btn small" id="zipOk">Download goedgekeurd</a>
         <a class="btn small" id="zipAll">Download alles</a>
       </div>
       <div class="grid" id="items"></div>
     </div>
+  </section>
+
+  <!-- costs -->
+  <section id="tab-costs" hidden>
+    <h2>Kosten</h2>
+    <div class="stats">
+      <div><span class="muted small">Vandaag</span><strong id="cToday">–</strong></div>
+      <div><span class="muted small">Deze maand</span><strong id="cMonth">–</strong></div>
+      <div><span class="muted small">Maandlimiet</span><strong id="cLimit">–</strong></div>
+    </div>
+    <p class="muted small">Dit zijn de kosten bij Google (Gemini), berekend per generatie en controle volgens de prijslijst van Google, in dollars.
+      De factuur zelf komt van Google Cloud. Bij het bereiken van de limiet worden nieuwe batches geweigerd en lopende foto's gepauzeerd.
+      Hosting (Railway, ongeveer $5 per maand) zit hier niet in.</p>
+    <form class="add" id="limitForm" style="grid-template-columns: 1fr auto; max-width: 420px">
+      <label>Maandlimiet in dollars<input type="text" name="limit" inputmode="decimal" required></label>
+      <button class="btn primary">Opslaan</button>
+    </form>
+    <h2 style="margin-top:24px">Per batch deze maand</h2>
+    <div id="costList" class="list"></div>
   </section>
 
   <!-- library -->
@@ -89,10 +111,11 @@ async function api(url, opts) {
 document.querySelectorAll('nav button').forEach(b => b.onclick = () => show(b.dataset.tab));
 function show(tab) {
   document.querySelectorAll('nav button').forEach(b => b.classList.toggle('active', b.dataset.tab === tab));
-  ['new', 'batches', 'library'].forEach(t => $('#tab-' + t).hidden = t !== tab);
+  ['new', 'batches', 'library', 'costs'].forEach(t => $('#tab-' + t).hidden = t !== tab);
   clearInterval(timer);
   if (tab === 'batches') current ? openBatch(current) : loadBatches();
   if (tab === 'library') loadLibrary();
+  if (tab === 'costs') loadCosts();
 }
 
 // ---- staging (drag & drop with folders)
@@ -180,8 +203,9 @@ async function openBatch(id) {
 }
 async function refresh() {
   if (!current) return;
-  const { batch, items } = await api('/api/batches/' + current);
+  const { batch, items, cost } = await api('/api/batches/' + current);
   $('#bvTitle').textContent = batch.name;
+  $('#bvCost').textContent = 'kosten ' + usd(cost);
   const c = s => items.filter(i => i.status === s).length;
   const busy = c('queued') + c('running');
   $('#bvStats').textContent = `${c('ok')} klaar · ${c('review')} check even${c('error') ? ` · ${c('error')} fout` : ''}${busy ? ` · ${busy} bezig` : ''}`;
@@ -191,7 +215,7 @@ async function refresh() {
 function renderCard(it) {
   const key = it.id + it.status + it.progress;
   if (cards[it.id] && cards[it.id].key === key) return;
-  const labels = { ok: 'Klaar', review: 'Check even', error: 'Fout', queued: 'In de wachtrij', running: 'Bezig' };
+  const labels = { ok: 'Klaar', review: 'Check even', error: 'Fout', queued: 'In de wachtrij', running: 'Bezig', paused: 'Gepauzeerd (limiet)' };
   const done = ['ok', 'review'].includes(it.status);
   const last = [...it.log].reverse().find(l => l.issues || l.error) || {};
   const issues = it.status === 'review' ? (last.issues || []) : it.status === 'error' ? [last.error || it.progress] : [];
@@ -205,7 +229,7 @@ function renderCard(it) {
         el('strong', { textContent: it.name }),
         el('span', { className: 'chip ' + it.status, textContent: labels[it.status] || it.status }),
         el('span', { className: 'spacer' }),
-        done || it.status === 'error' ? el('button', { className: 'btn small', textContent: 'Opnieuw', onclick: () => retry(it.id) }) : el('span', { className: 'muted small', textContent: it.progress || '' })),
+        done || it.status === 'error' || it.status === 'paused' ? el('button', { className: 'btn small', textContent: 'Opnieuw', onclick: () => retry(it.id) }) : el('span', { className: 'muted small', textContent: it.progress || '' })),
       issues.length ? el('ul', { className: 'issues' }, ...issues.map(i => el('li', { textContent: i }))) : ''));
   if (cards[it.id]) cards[it.id].node.replaceWith(card); else $('#items').append(card);
   cards[it.id] = { key, node: card };
@@ -230,9 +254,36 @@ $('#libForm').addEventListener('submit', async e => {
 });
 
 api('/api/me').then(u => $('#who').textContent = u.email);
+
+// ---- costs
+const usd = v => '$' + (v || 0).toFixed(2);
+async function loadMeter() {
+  const c = await api('/api/costs');
+  $('#meterText').textContent = `${usd(c.month)} / ${usd(c.limit)}`;
+  const pct = c.limit ? Math.min(100, 100 * c.month / c.limit) : 100;
+  $('#meterBar').style.width = pct + '%';
+  $('#meter').classList.toggle('warn', pct >= 80);
+  return c;
+}
+async function loadCosts() {
+  const c = await loadMeter();
+  $('#cToday').textContent = usd(c.today); $('#cMonth').textContent = usd(c.month); $('#cLimit').textContent = usd(c.limit);
+  $('#limitForm').limit.value = c.limit;
+  $('#costList').replaceChildren(...(c.per_batch.length ? c.per_batch.map(b => el('div', { className: 'batch', onclick: () => { current = b.id; show('batches'); } },
+    el('strong', { textContent: b.name }), el('span', { className: 'spacer' }),
+    el('span', { className: 'muted small', textContent: `${b.items} items · ${usd(b.items ? b.cost / b.items : 0)} per item` }),
+    el('strong', { textContent: usd(b.cost) }))) : [el('p', { className: 'muted', textContent: 'Nog niets uitgegeven deze maand.' })]));
+}
+$('#meter').onclick = () => show('costs');
+$('#limitForm').addEventListener('submit', async e => {
+  e.preventDefault();
+  const fd = new FormData(); fd.append('limit', String(e.target.limit.value).replace(',', '.'));
+  try { await api('/api/settings/limit', { method: 'POST', body: fd }); loadCosts(); } catch (err) { alert(err.message); }
+});
+loadMeter(); setInterval(loadMeter, 15000);
 // deep links: #batch=<id> opens a batch, #library opens the library
 if (location.hash.startsWith('#batch=')) { current = location.hash.slice(7); show('batches'); }
-else if (location.hash === '#library') show('library');
+else if (['#library', '#costs'].includes(location.hash)) show(location.hash.slice(1));
 </script>
 </body>
 </html>

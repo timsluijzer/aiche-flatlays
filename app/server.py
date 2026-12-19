@@ -51,6 +51,8 @@ CREATE TABLE IF NOT EXISTS batches (id TEXT PRIMARY KEY, name TEXT, owner TEXT, 
 CREATE TABLE IF NOT EXISTS items (id TEXT PRIMARY KEY, batch TEXT, name TEXT, main TEXT, closeups TEXT,
   status TEXT, progress TEXT, result TEXT, log TEXT, created REAL);
 CREATE TABLE IF NOT EXISTS library (id TEXT PRIMARY KEY, name TEXT, note TEXT, path TEXT, created REAL);
+CREATE TABLE IF NOT EXISTS usage (ts REAL, item TEXT, batch TEXT, model TEXT, cost REAL);
+CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT);
 """)
 
 
@@ -158,6 +160,68 @@ def me(u=Depends(current_user)):
     return u
 
 
+# ------------------------------------------------------------------ costs and monthly limit
+
+def month_start(now=None):
+    t = time.localtime(now or time.time())
+    return time.mktime((t.tm_year, t.tm_mon, 1, 0, 0, 0, 0, 0, -1))
+
+
+def day_start(now=None):
+    t = time.localtime(now or time.time())
+    return time.mktime((t.tm_year, t.tm_mon, t.tm_mday, 0, 0, 0, 0, 0, -1))
+
+
+def monthly_limit():
+    r = q("SELECT value FROM settings WHERE key='monthly_limit'", one=True)
+    return float(r["value"]) if r else float(os.environ.get("MONTHLY_LIMIT_USD", "100"))
+
+
+def spent_since(ts):
+    r = q("SELECT COALESCE(SUM(cost),0) c FROM usage WHERE ts>=?", (ts,), one=True)
+    return r["c"]
+
+
+def record_usage(item_id, model, cost):
+    batch = None
+    if item_id:
+        r = q("SELECT batch FROM items WHERE id=?", (item_id,), one=True)
+        batch = r["batch"] if r else None
+    q("INSERT INTO usage VALUES (?,?,?,?,?)", (time.time(), item_id, batch, model, cost))
+
+
+def check_budget():
+    if spent_since(month_start()) >= monthly_limit():
+        raise pipeline.BudgetExceeded("Maandlimiet bereikt")
+
+
+pipeline.usage_hook = record_usage
+pipeline.budget_check = check_budget
+
+
+@app.get("/api/costs")
+def costs(u=Depends(current_user)):
+    m = month_start()
+    per_batch = [dict(r) for r in q("""SELECT b.id, b.name, COALESCE(SUM(u.cost),0) cost, COUNT(DISTINCT i.id) items
+        FROM batches b JOIN items i ON i.batch=b.id LEFT JOIN usage u ON u.item=i.id
+        WHERE b.created>=? GROUP BY b.id ORDER BY b.created DESC""", (m,))]
+    return {"today": spent_since(day_start()), "month": spent_since(m), "limit": monthly_limit(),
+            "per_batch": per_batch}
+
+
+@app.post("/api/settings/limit")
+def set_limit(limit: float = Form(...), u=Depends(current_user)):
+    if limit < 0:
+        raise HTTPException(400, "Limiet moet positief zijn")
+    q("INSERT OR REPLACE INTO settings VALUES ('monthly_limit', ?)", (str(limit),))
+    # resume items that were paused by the limit
+    if spent_since(month_start()) < limit:
+        for r in q("SELECT id FROM items WHERE status='paused'"):
+            q("UPDATE items SET status='queued', progress='in de wachtrij' WHERE id=?", (r["id"],))
+            pool.submit(run_item, r["id"])
+    return {"ok": True}
+
+
 # ------------------------------------------------------------------ brand library
 
 def library_items():
@@ -227,9 +291,11 @@ def run_item(item_id):
         res = pipeline.process_item(
             it["main"], json.loads(it["closeups"]), style_refs(), library_items(),
             os.path.join(DATA, "work", item_id), tries=TRIES,
-            progress=lambda m: q("UPDATE items SET progress=? WHERE id=?", (m, item_id)))
+            progress=lambda m: q("UPDATE items SET progress=? WHERE id=?", (m, item_id)), item_id=item_id)
         q("UPDATE items SET status=?, progress='', result=?, log=? WHERE id=?",
           (res["status"], res["result"], json.dumps(res["log"]), item_id))
+    except pipeline.BudgetExceeded:
+        q("UPDATE items SET status='paused', progress='maandlimiet bereikt' WHERE id=?", (item_id,))
     except Exception as e:
         q("UPDATE items SET status='error', progress=?, log=? WHERE id=?",
           (str(e)[:200], json.dumps([{"error": str(e)[:500]}]), item_id))
@@ -242,6 +308,8 @@ def safe(name):
 @app.post("/api/batches")
 async def create_batch(request: Request, u=Depends(current_user)):
     """multipart: files[] with paths[] (relative path, 'map/foto.jpg' groups photos into one item)."""
+    if spent_since(month_start()) >= monthly_limit():
+        raise HTTPException(400, "De maandlimiet is bereikt. Verhoog hem onder Kosten.")
     form = await request.form()
     files, paths = form.getlist("files"), form.getlist("paths")
     if not files:
@@ -278,7 +346,8 @@ async def create_batch(request: Request, u=Depends(current_user)):
 @app.get("/api/batches")
 def list_batches(u=Depends(current_user)):
     rows = q("""SELECT b.*, COUNT(i.id) n, SUM(i.status='ok') ok, SUM(i.status='review') review,
-                SUM(i.status IN ('queued','running')) busy, SUM(i.status='error') err
+                SUM(i.status IN ('queued','running')) busy, SUM(i.status='error') err,
+                SUM(i.status='paused') paused
                 FROM batches b LEFT JOIN items i ON i.batch=b.id GROUP BY b.id ORDER BY b.created DESC LIMIT 100""")
     return [dict(r) for r in rows]
 
@@ -291,7 +360,8 @@ def get_batch(bid: str, u=Depends(current_user)):
     items = [{"id": r["id"], "name": r["name"], "status": r["status"], "progress": r["progress"],
               "closeups": len(json.loads(r["closeups"])), "log": json.loads(r["log"] or "[]")}
              for r in q("SELECT * FROM items WHERE batch=? ORDER BY name", (bid,))]
-    return {"batch": dict(b), "items": items}
+    cost = q("SELECT COALESCE(SUM(cost),0) c FROM usage WHERE batch=?", (bid,), one=True)["c"]
+    return {"batch": dict(b), "items": items, "cost": cost}
 
 
 @app.delete("/api/batches/{bid}")

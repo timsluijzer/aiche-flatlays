@@ -11,6 +11,7 @@ import base64
 import io
 import json
 import os
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -30,6 +31,33 @@ API = "https://generativelanguage.googleapis.com/v1beta/models"
 IMAGE_MODEL = os.environ.get("IMAGE_MODEL", "gemini-3-pro-image")
 VISION_MODEL = os.environ.get("VISION_MODEL", "gemini-3.1-pro-preview")
 BRAND = os.environ.get("BRAND_NAME", "AICHE")  # helps the checker read stylised letters, never sent to the generator
+
+
+# ---------------------------------------------------------------- cost tracking
+# Paid-tier prices in USD per 1M tokens (aistudio.google.com/docs/pricing, Dec 2026).
+PRICES = {
+    "gemini-3-pro-image": {"in": 2.0, "text_out": 12.0, "image_out": 120.0},
+    "gemini-3.1-pro-preview": {"in": 2.0, "text_out": 12.0, "image_out": 12.0},
+}
+DEFAULT_PRICE = {"in": 2.0, "text_out": 12.0, "image_out": 120.0}
+_ctx = threading.local()
+usage_hook = None      # set by the server: fn(item_id, model, cost_usd)
+budget_check = None    # set by the server: fn() -> raises when the monthly limit is reached
+
+
+class BudgetExceeded(RuntimeError):
+    pass
+
+
+def cost_of(model, usage):
+    p = PRICES.get(model, DEFAULT_PRICE)
+    cost = usage.get("promptTokenCount", 0) * p["in"]
+    out = usage.get("candidatesTokenCount", 0)
+    image_out = sum(d.get("tokenCount", 0) for d in usage.get("candidatesTokensDetails", [])
+                    if d.get("modality") == "IMAGE")
+    cost += image_out * p["image_out"] + (out - image_out) * p["text_out"]
+    cost += usage.get("thoughtsTokenCount", 0) * p["text_out"]
+    return cost / 1_000_000
 
 
 def api_key():
@@ -55,6 +83,18 @@ def img_part(im, max_side=2048):
 
 
 def call(model, parts, config, retries=4):
+    if budget_check:
+        budget_check()
+    d = _call(model, parts, config, retries)
+    if usage_hook:
+        try:
+            usage_hook(getattr(_ctx, "item", None), model, cost_of(model, d.get("usageMetadata", {})))
+        except Exception:
+            pass
+    return d
+
+
+def _call(model, parts, config, retries=4):
     body = json.dumps({"contents": [{"role": "user", "parts": parts}], "generationConfig": config}).encode()
     for attempt in range(retries):
         req = urllib.request.Request(f"{API}/{model}:generateContent", data=body,
@@ -379,9 +419,10 @@ def finish(im):
 
 # ---------------------------------------------------------------- orchestration
 
-def process_item(main_path, closeup_paths, refs, library, workdir, tries=3, progress=lambda msg: None):
+def process_item(main_path, closeup_paths, refs, library, workdir, tries=3, progress=lambda msg: None, item_id=None):
     """Returns dict(status='ok'|'review', result=path, log=[...])."""
     os.makedirs(workdir, exist_ok=True)
+    _ctx.item = item_id
     orig = load(main_path)
     progress("labels zoeken")
     details = detail_crops(orig)
@@ -401,6 +442,8 @@ def process_item(main_path, closeup_paths, refs, library, workdir, tries=3, prog
             progress(f"poging {t}: controleren")
             replaced = [l.split(":")[0] for l in lab if "replaced from" in l]
             verdict = check(orig, fixed, details, library, replaced)
+        except BudgetExceeded:
+            raise
         except Exception as e:
             log.append({"try": t, "error": str(e)[:300]})
             continue

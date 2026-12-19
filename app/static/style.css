@@ -60,3 +60,11 @@ input[type=text] { font: inherit; padding: 8px 10px; border: 1px solid var(--lin
 .lightbox { position: fixed; inset: 0; background: rgba(0,0,0,.85); display: grid; place-items: center; z-index: 20; cursor: zoom-out; }
 .lightbox img { max-width: 94vw; max-height: 94vh; }
 @media (max-width: 760px) { form.add { grid-template-columns: 1fr; } header { flex-wrap: wrap; } }
+.meter { display: flex; align-items: center; gap: 8px; border: 1px solid var(--line); background: #fff; border-radius: 8px; padding: 6px 10px; font: inherit; font-size: 13px; cursor: pointer; }
+.meter .bar { width: 70px; }
+.meter.warn { border-color: var(--warn); color: var(--warn); }
+.meter.warn .bar i { background: var(--warn); }
+.stats { display: grid; grid-template-columns: repeat(3, minmax(0, 220px)); gap: 12px; margin-bottom: 14px; }
+.stats div { background: #fff; border: 1px solid var(--line); border-radius: 12px; padding: 14px 16px; display: grid; gap: 4px; }
+.stats strong { font-size: 22px; }
+.chip.paused { background: #fbefdc; color: var(--warn); }

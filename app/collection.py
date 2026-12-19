@@ -103,27 +103,59 @@ def contact_sheets(styles, cols=6, rows=6, tile=(300, 190)):
     return sheets
 
 
-MATCH_PROMPT = """The first image is a studio photo of one garment. The other images are numbered technical
+SHORTLIST_PROMPT = """The first image is a studio photo of one garment. The other images are numbered technical
 drawings (front and back) of every style in this collection; the number is printed in red above each drawing.
-Which drawing shows this exact garment? Compare silhouette, pockets, seams, panels, collar, closures and
+Which drawings could show this garment? Compare silhouette, pockets, seams, panels, collar, closures and
 graphic placement; ignore colour differences between drawing and photo.
-Return ONLY JSON: {{"number": n or null, "sure": true/false}}. Use null if none of them is this garment.
-Garment category hints from the drawings: {cats}"""
+Return ONLY JSON: {{"candidates": [n, ...]}} with the up to 4 most likely numbers, best first, or [] if none fit.
+Categories in this collection: {cats}"""
+
+DECIDE_PROMPT = """You get photos of ONE real garment (a studio photo and the original phone photo, maybe close-ups),
+followed by a few candidate technical drawings (front and back), each with its number.
+Several candidates can look alike (e.g. several jeans). Decide using the details that DIFFER between the candidates:
+patches and labels (front, waistband, back), embroidery, back pockets, wash and fading pattern, rips, hems, leg shape,
+belt loops, stitching colour. Mention which details decided it, using the product names (never the numbers).
+Only set "sure" to true when a visible, distinguishing detail confirms the choice and rules out the other candidates.
+If the deciding detail is not visible in the photos (e.g. only the back differs and there is no back photo), set "sure" false.
+Return ONLY JSON: {{"number": n or null, "sure": true/false, "why": "one short sentence in Dutch"}}"""
 
 
-def match_by_drawing(result_path, styles):
+def match_by_drawing(result_path, styles, original_path=None, closeup_paths=()):
+    """Two steps: shortlist from contact sheets of the whole collection, then a close look at the shortlist
+    with the original photo. Returns (style or None, sure, why, shortlist ids)."""
     sheets = contact_sheets(styles)
     if not sheets:
-        return None, False
+        return None, False, "", []
+    by_id = {str(s["id"]): s for s in styles}
     cats = ", ".join(sorted({s["category"] for s in styles if s["category"]}))
-    parts = [{"text": "STUDIO PHOTO:"}, pipeline.img_part(pipeline.load(result_path), 1024)]
+    result = pipeline.load(result_path)
+    parts = [{"text": "STUDIO PHOTO:"}, pipeline.img_part(result, 1024)]
     for i, sh in enumerate(sheets, 1):
         parts += [{"text": f"DRAWINGS {i}:"}, pipeline.img_part(sh, 1800)]
-    parts.append({"text": MATCH_PROMPT.format(cats=cats)})
+    parts.append({"text": SHORTLIST_PROMPT.format(cats=cats)})
+    d = pipeline.call_json(parts)
+    if isinstance(d, list):
+        d = d[0] if d else {}
+    shortlist = [by_id[str(n).lstrip("#")] for n in (d.get("candidates") or []) if str(n).lstrip("#") in by_id][:4]
+    if not shortlist:
+        return None, False, "", []
+    ids = [x["id"] for x in shortlist]
+
+    parts = [{"text": "STUDIO PHOTO OF THE GARMENT:"}, pipeline.img_part(result, 1400)]
+    if original_path:
+        parts += [{"text": "ORIGINAL PHONE PHOTO OF THE SAME GARMENT:"}, pipeline.img_part(pipeline.load(original_path), 1400)]
+    for p in list(closeup_paths)[:4]:
+        parts += [{"text": "CLOSE-UP OF THE SAME GARMENT:"}, pipeline.img_part(pipeline.load(p), 900)]
+    for s in shortlist:
+        if s["drawing"]:
+            parts += [{"text": f"CANDIDATE {s['id']} ({s['name']}):"}, pipeline.img_part(pipeline.load(s["drawing"]), 1200)]
+    parts.append({"text": DECIDE_PROMPT})
     d = pipeline.call_json(parts)
     if isinstance(d, list):
         d = d[0] if d else {}
     n = d.get("number")
-    by_id = {str(s["id"]): s for s in styles}
     s = by_id.get(str(n).lstrip("#")) if n is not None else None
-    return s, bool(d.get("sure")) and s is not None
+    if s is None:
+        s = shortlist[0]
+        return s, False, d.get("why", ""), ids
+    return s, bool(d.get("sure")), d.get("why", ""), ids

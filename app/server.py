@@ -61,7 +61,7 @@ CREATE TABLE IF NOT EXISTS styles (id INTEGER PRIMARY KEY AUTOINCREMENT, collect
 """)
 # columns added after the first release
 for table, col in [("batches", "collection TEXT"), ("items", "style INTEGER"), ("items", "match TEXT"),
-                   ("items", "note TEXT")]:
+                   ("items", "note TEXT"), ("items", "cands TEXT"), ("items", "why TEXT")]:
     try:
         CON.execute(f"ALTER TABLE {table} ADD COLUMN {col}")
     except sqlite3.OperationalError:
@@ -329,18 +329,20 @@ def match_item(item_id):
     if not styles:
         return
     s = collection.match_by_name(it["name"], styles)
-    how = "naam"
+    how, why, cands = "naam", "Mapnaam lijkt op de productnaam.", []
     if not s:
         q("UPDATE items SET progress='koppelen aan Excel' WHERE id=?", (item_id,))
         pipeline._ctx.item = item_id
         try:
-            s, sure = collection.match_by_drawing(it["result"], styles)
+            s, sure, why, cands = collection.match_by_drawing(it["result"], styles, it["main"], json.loads(it["closeups"]))
         except pipeline.BudgetExceeded:
             raise
         except Exception:
-            s, sure = None, False
+            s, sure, why, cands = None, False, "", []
         how = "tekening" if sure else "twijfel"
-    q("UPDATE items SET style=?, match=?, progress='' WHERE id=?", (s["id"] if s else None, how if s else None, item_id))
+    # an automatic match is only a proposal; the team confirms it (match='hand')
+    q("UPDATE items SET style=?, match=?, why=?, cands=?, progress='' WHERE id=?",
+      (s["id"] if s else None, how if s else None, why, json.dumps(cands), item_id))
 
 
 def safe(name):
@@ -406,10 +408,11 @@ def get_batch(bid: str, u=Depends(current_user)):
         raise HTTPException(404)
     items = [{"id": r["id"], "name": r["name"], "status": r["status"], "progress": r["progress"],
               "closeups": len(json.loads(r["closeups"])), "log": json.loads(r["log"] or "[]"),
-              "style": r["style"], "match": r["match"], "note": r["note"] or ""}
+              "style": r["style"], "match": r["match"], "note": r["note"] or "", "why": r["why"] or "",
+              "cands": json.loads(r["cands"] or "[]")}
              for r in q("SELECT * FROM items WHERE batch=? ORDER BY name", (bid,))]
     cost = q("SELECT COALESCE(SUM(cost),0) c FROM usage WHERE batch=?", (bid,), one=True)["c"]
-    styles = [{"id": s["id"], "no": s["no"], "name": s["name"], "color": s["color"]}
+    styles = [{"id": s["id"], "no": s["no"], "name": s["name"], "color": s["color"], "drawing": bool(s["drawing"])}
               for s in styles_of(b["collection"])] if b["collection"] else []
     coll = q("SELECT season, name FROM collections WHERE id=?", (b["collection"],), one=True) if b["collection"] else None
     return {"batch": dict(b), "items": items, "cost": cost, "styles": styles,
@@ -473,7 +476,7 @@ def set_style(iid: str, style: str = Form(""), u=Depends(current_user)):
 def list_collections(u=Depends(current_user)):
     rows = q("""SELECT c.id, c.season, c.name, c.filename, c.created, COUNT(s.id) styles,
                 (SELECT COUNT(DISTINCT i.style) FROM items i JOIN styles s2 ON s2.id=i.style
-                 WHERE s2.collection=c.id AND i.status='ok') done
+                 WHERE s2.collection=c.id AND i.status='ok' AND i.match='hand') done
                 FROM collections c LEFT JOIN styles s ON s.collection=c.id GROUP BY c.id ORDER BY c.created DESC""")
     return [dict(r) for r in rows]
 
@@ -506,7 +509,8 @@ def get_collection(cid: str, u=Depends(current_user)):
         raise HTTPException(404)
     out = []
     for s in styles_of(cid):
-        its = q("SELECT id, status FROM items WHERE style=? AND result IS NOT NULL ORDER BY status='ok' DESC, created DESC",
+        its = q("""SELECT id, status, match FROM items WHERE style=? AND result IS NOT NULL
+                   ORDER BY match='hand' DESC, status='ok' DESC, created DESC""",
                 (s["id"],))
         out.append({"id": s["id"], "no": s["no"], "name": s["name"], "category": s["category"], "color": s["color"],
                     "drawing": bool(s["drawing"]), "items": [dict(i) for i in its]})
@@ -551,7 +555,7 @@ def item_file(iid: str, kind: str, u=Depends(current_user)):
 def batch_zip(bid: str, which: str = "ok", u=Depends(current_user)):
     states = ("ok",) if which == "ok" else ("ok", "review")
     rows = q("""SELECT i.*, s.no s_no, s.name s_name, s.color s_color, s.style_number s_number FROM items i
-                LEFT JOIN styles s ON s.id=i.style WHERE i.batch=? AND i.result IS NOT NULL""", (bid,))
+                LEFT JOIN styles s ON s.id=i.style AND i.match='hand' WHERE i.batch=? AND i.result IS NOT NULL""", (bid,))
     buf = io.BytesIO()
     with zipfile.ZipFile(buf, "w", zipfile.ZIP_STORED) as z:
         for r in rows:

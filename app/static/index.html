@@ -235,19 +235,20 @@ async function openBatch(id) {
 async function refresh() {
   if (!current) return;
   const { batch, items, cost, styles, collection } = await api('/api/batches/' + current);
+  const toConfirm = styles.length ? items.filter(i => ['ok', 'review'].includes(i.status) && i.match !== 'hand').length : 0;
   batchStyles = styles; 
   $('#bvTitle').textContent = batch.name + (collection ? ` · ${collection.season} ${collection.name}` : '');
   $('#bvCost').textContent = 'kosten ' + usd(cost);
   const c = s => items.filter(i => i.status === s).length;
   const busy = c('queued') + c('running');
-  $('#bvStats').textContent = `${c('ok')} klaar · ${c('review')} check even${c('error') ? ` · ${c('error')} fout` : ''}${busy ? ` · ${busy} bezig` : ''}`;
+  $('#bvStats').textContent = `${c('ok')} klaar · ${c('review')} check even${c('error') ? ` · ${c('error')} fout` : ''}${busy ? ` · ${busy} bezig` : ''}${toConfirm ? ` · ${toConfirm} koppeling${toConfirm > 1 ? 'en' : ''} bevestigen` : ''}`;
   items.forEach(it => renderCard(it));
-  if (!busy) clearInterval(timer);
+  if (!busy && !items.some(i => i.progress === 'koppelen aan Excel')) clearInterval(timer);
 }
 let batchStyles = [];
 function styleLabel(s) { return `${s.no ? s.no + '. ' : ''}${s.name}${s.color ? ' · ' + s.color : ''}`; }
 function renderCard(it) {
-  const key = it.id + it.status + it.progress + it.style + it.match;
+  const key = [it.id, it.status, it.progress, it.style, it.match, batchStyles.length].join('|');
   if (cards[it.id] && cards[it.id].key === key) return;
   const labels = { ok: 'Klaar', review: 'Check even', error: 'Fout', queued: 'In de wachtrij', running: 'Bezig', paused: 'Gepauzeerd (limiet)' };
   const done = ['ok', 'review'].includes(it.status);
@@ -270,14 +271,36 @@ function renderCard(it) {
   if (cards[it.id]) cards[it.id].node.replaceWith(card); else $('#items').append(card);
   cards[it.id] = { key, node: card };
 }
+async function setStyle(id, style) { const fd = new FormData(); fd.append('style', style);
+  await api(`/api/items/${id}/style`, { method: 'POST', body: fd }); clearInterval(timer); await refresh(); timer = setInterval(refresh, 4000); }
 function styleRow(it) {
-  const sel = el('select', { onchange: async () => { const fd = new FormData(); fd.append('style', sel.value);
-    await api(`/api/items/${it.id}/style`, { method: 'POST', body: fd }); refresh(); } },
-    el('option', { value: '', textContent: it.progress === 'koppelen aan Excel' ? 'Koppelen…' : '— niet gekoppeld —' }),
-    ...batchStyles.map(s => el('option', { value: s.id, textContent: styleLabel(s), selected: s.id === it.style })));
-  const how = { naam: 'via mapnaam', tekening: 'via tekening', twijfel: 'twijfel, check even', hand: 'met de hand' }[it.match] || '';
-  return el('div', { className: 'stylerow' }, el('span', { className: 'small muted', textContent: 'Excel-regel' }), sel,
-    how ? el('span', { className: 'chip ' + (it.match === 'twijfel' ? 'review' : ''), textContent: how }) : '');
+  const byId = Object.fromEntries(batchStyles.map(s => [s.id, s]));
+  const st = byId[it.style];
+  const pick = el('select', { onchange: () => pick.value && setStyle(it.id, pick.value) },
+    el('option', { value: '', textContent: 'Kies de juiste regel…' }),
+    ...batchStyles.map(s => el('option', { value: s.id, textContent: styleLabel(s) })));
+  const thumb = s => s && s.drawing ? el('img', { className: 'drawing', src: `/files/style/${s.id}`, loading: 'lazy', onclick: e => zoom(e.target.src) }) : '';
+  if (it.match === 'hand' && st) {
+    return el('div', { className: 'match done' }, thumb(st),
+      el('div', {}, el('span', { className: 'small muted', textContent: 'Gekoppeld aan' }), el('strong', { textContent: styleLabel(st) })),
+      el('span', { className: 'spacer' }),
+      el('button', { className: 'btn small', textContent: 'Wijzig', onclick: () => setStyle(it.id, '') }));
+  }
+  if (it.progress === 'koppelen aan Excel') return el('div', { className: 'match' }, el('span', { className: 'small muted', textContent: 'Zoekt de juiste regel in de Excel…' }));
+  if (st) {
+    const others = it.cands.filter(c => c !== st.id && byId[c]).map(c => byId[c]);
+    return el('div', { className: 'match ask' + (it.match === 'twijfel' ? ' doubt' : '') },
+      el('div', { className: 'row' }, thumb(st),
+        el('div', { style: 'flex:1' },
+          el('span', { className: 'small muted', textContent: it.match === 'twijfel' ? 'Twijfel. Is dit deze?' : 'Is dit deze?' }),
+          el('strong', { textContent: styleLabel(st) }),
+          it.why ? el('div', { className: 'small muted why', textContent: it.why }) : '')),
+      el('div', { className: 'row' },
+        el('button', { className: 'btn small primary', textContent: 'Ja', onclick: () => setStyle(it.id, st.id) }),
+        ...others.map(o => el('button', { className: 'btn small alt', title: styleLabel(o), onclick: () => setStyle(it.id, o.id) }, thumb(o), el('span', { textContent: o.name }))),
+        pick));
+  }
+  return el('div', { className: 'match ask doubt' }, el('span', { className: 'small muted', textContent: 'Geen regel gevonden. Welke is het?' }), pick);
 }
 function actionsRow(it) {
   const note = el('input', { type: 'text', placeholder: 'Opmerking, bijv. "label klopt niet"', value: it.note || '' });
@@ -334,13 +357,13 @@ async function openColl(id) {
   const done = styles.filter(s => s.items.some(i => i.status === 'ok')).length;
   $('#cvStats').textContent = `${done} van ${styles.length} styles hebben een goedgekeurde foto`;
   $('#styles').replaceChildren(...styles.map(s => {
-    const ok = s.items.find(i => i.status === 'ok'), any = ok || s.items[0];
+    const ok = s.items.find(i => i.status === 'ok' && i.match === 'hand'), any = ok || s.items[0];
     return el('div', { className: 'card' + (ok ? '' : ' missing') },
       el('div', { className: 'pair' },
         el('div', {}, s.drawing ? el('img', { src: `/files/style/${s.id}`, loading: 'lazy' }) : ''),
         el('div', {}, any ? el('img', { src: `/files/item/${any.id}/result`, loading: 'lazy', onclick: e => zoom(e.target.src) }) : el('span', { className: 'muted small', textContent: 'nog geen foto' }))),
       el('div', { className: 'meta' }, el('strong', { textContent: styleLabel(s) }),
-        el('div', { className: 'muted small', textContent: s.category + (s.items.length > 1 ? ` · ${s.items.length} foto's` : '') + (any && !ok ? ' · check even' : '') })));
+        el('div', { className: 'muted small', textContent: s.category + (s.items.length > 1 ? ` · ${s.items.length} foto's` : '') + (any && !ok ? ' · nog bevestigen' : '') })));
   }));
 }
 $('#collBack').onclick = () => { currentColl = null; history.replaceState(null, '', location.pathname); loadCollections(); };

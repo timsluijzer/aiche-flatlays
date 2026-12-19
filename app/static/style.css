@@ -103,3 +103,13 @@ nav button, .meter { white-space: nowrap; }
 header { gap: 14px; padding: 14px 20px; }
 nav button { padding: 7px 9px; }
 @media (max-width: 1300px) { header .who { display: none; } }
+
+.match { margin-top: 10px; display: flex; gap: 10px; align-items: center; flex-wrap: wrap; }
+.match.ask { display: grid; gap: 10px; padding: 10px; border: 1px solid var(--ink); background: var(--bg); }
+.match.ask.doubt { border-color: var(--warn); }
+.match strong { display: block; }
+.match img.drawing { width: 96px; height: 60px; object-fit: contain; background: #fff; border: 1px solid var(--line); cursor: zoom-in; }
+.match .why { margin-top: 4px; font-family: inherit; text-transform: none; letter-spacing: 0; }
+.match .btn.alt { gap: 6px; text-transform: none; letter-spacing: 0; font-family: inherit; }
+.match .btn.alt img.drawing { width: 48px; height: 30px; }
+.match select { flex: 1; min-width: 140px; }

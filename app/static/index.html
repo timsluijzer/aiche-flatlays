@@ -27,6 +27,7 @@
 <main class="app">
   <!-- new batch -->
   <section id="tab-new">
+    <p class="hint" id="trialNote" hidden></p>
     <div class="drop" id="drop">
       <strong>Sleep hier je mappen of foto's in</strong>
       <span class="muted">Eén map per kledingstuk. Losse foto's worden elk een eigen item.</span>
@@ -141,6 +142,15 @@
         <label>Limiet per maand ($)<input type="text" name="limit" inputmode="decimal" value="25"></label>
         <button class="btn primary">Aanmaken</button>
       </form>
+      <h2 style="margin-top:24px">Proeflink zonder login</h2>
+      <p class="muted small">Maakt een eigen lege workspace. Wie de link heeft, kan zonder inloggen een paar kledingstukken laten maken en ziet niets van jullie.</p>
+      <form class="add" id="trialForm" style="grid-template-columns: 1fr .6fr .6fr auto">
+        <label>Voor wie<input type="text" name="name" required placeholder="Merknaam"></label>
+        <label>Aantal kledingstukken<input type="text" name="items" inputmode="numeric" value="2"></label>
+        <label>Max kosten ($)<input type="text" name="limit" inputmode="decimal" value="5"></label>
+        <button class="btn primary">Maak link</button>
+      </form>
+      <p id="trialOut" class="hint" hidden></p>
     </div>
   </section>
 
@@ -151,7 +161,7 @@
       Elke flatlay wordt hiertegen gemaakt en gecontroleerd. Platte labels en patches worden letterlijk teruggeplakt.
       Fotografeer recht van boven, label vult het beeld.</p>
     <form class="add" id="libForm">
-      <label>Naam<input type="text" name="name" required placeholder="Neklabel AICHE"></label>
+      <label>Naam<input type="text" name="name" required placeholder="Neklabel"></label>
       <label>Omschrijving (optioneel)<input type="text" name="note" placeholder="Wit geweven, zwarte letters, in de nek"></label>
       <label>Foto<input type="file" name="file" accept="image/*,.heic,.heif" required></label>
       <button class="btn primary">Toevoegen</button>
@@ -237,7 +247,7 @@ $('#start').onclick = async () => {
     const fd = new FormData();
     staged.forEach(s => { fd.append('files', s.file, s.file.name); fd.append('paths', s.path); });
     fd.append('collection', $('#collSel').value);
-    const r = await api('/api/batches', { method: 'POST', body: fd });
+    const r = await api('/api/batches', { method: 'POST', body: fd }); loadMe();
     staged = []; renderStaged();
     current = r.id; show('batches');
   } catch (e) { alert('Uploaden mislukt: ' + e.message); }
@@ -459,6 +469,16 @@ async function loadMe() {
   pick.replaceChildren(...me.workspaces.map(w => el('option', { value: w.id, textContent: w.name, selected: w.id === me.ws })));
   pick.hidden = me.workspaces.length < 2;
   document.title = `${me.name} · Flatlays`;
+  if (me.trial) {
+    // a trial link: only the work itself, nothing of the team around it
+    ['team', 'costs'].forEach(t => $(`nav button[data-tab="${t}"]`).hidden = true);
+    ['#meter', '#who', 'header form'].forEach(q => $(q).style.display = 'none');
+    $('header .brand img').style.display = 'none';
+    const left = me.trial.max_items - me.trial.used;
+    $('#trialNote').hidden = false;
+    $('#trialNote').textContent = left > 0 ? `Proefversie voor ${me.name}: je kunt nog ${left} van de ${me.trial.max_items} kledingstukken laten maken.`
+      : `De proef is op: je ${me.trial.max_items} kledingstukken staan onder Batches.`;
+  }
 }
 $('#wsPick').onchange = async e => {
   const fd = new FormData(); fd.append('ws', e.target.value);
@@ -492,6 +512,8 @@ async function loadTeam() {
         el('button', { className: 'btn small', textContent: 'Opslaan', onclick: async () => {
           const fd = new FormData(); fd.append('limit', String(inp.value).replace(',', '.'));
           try { await api(`/api/admin/workspaces/${w.id}/limit`, { method: 'POST', body: fd }); loadTeam(); loadMeter(); } catch (err) { alert(err.message); } } }),
+        w.url ? el('button', { className: 'btn small', textContent: 'Kopieer proeflink', title: w.url, onclick: async e => {
+          await navigator.clipboard.writeText(w.url).catch(() => prompt('Proeflink', w.url)); e.target.textContent = 'Gekopieerd'; } }) : '',
         w.id !== me.ws ? el('button', { className: 'btn small', textContent: 'Openen', onclick: () => { $('#wsPick').value = w.id; $('#wsPick').onchange({ target: { value: w.id } }); } }) : '');
     }));
   }
@@ -503,6 +525,16 @@ $('#inviteForm').addEventListener('submit', async e => {
 $('#wsForm').addEventListener('submit', async e => {
   e.preventDefault();
   try { await api('/api/workspace', { method: 'POST', body: new FormData(e.target) }); loadTeam(); } catch (err) { alert(err.message); }
+});
+$('#trialForm').addEventListener('submit', async e => {
+  e.preventDefault();
+  const fd = new FormData(e.target); fd.set('limit', String(fd.get('limit') || '5').replace(',', '.'));
+  try {
+    const r = await api('/api/admin/trials', { method: 'POST', body: fd });
+    $('#trialOut').hidden = false; $('#trialOut').textContent = 'Proeflink (gekopieerd): ' + r.url;
+    navigator.clipboard.writeText(r.url).catch(() => {});
+    e.target.reset(); e.target.items.value = 2; e.target.limit.value = 5; loadTeam();
+  } catch (err) { alert(err.message); }
 });
 $('#newWsForm').addEventListener('submit', async e => {
   e.preventDefault();

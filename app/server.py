@@ -84,6 +84,7 @@ def q(sql, args=(), one=False):
 CON.executescript("""
 CREATE TABLE IF NOT EXISTS workspaces (id TEXT PRIMARY KEY, name TEXT, brand TEXT, limit_usd REAL, created REAL);
 CREATE TABLE IF NOT EXISTS members (email TEXT, ws TEXT, role TEXT, added REAL, PRIMARY KEY (email, ws));
+CREATE TABLE IF NOT EXISTS trials (token TEXT PRIMARY KEY, ws TEXT, max_items INTEGER, used INTEGER, created REAL);
 """)
 HOME_WS = "aiche"
 NEW_WS_LIMIT = float(os.environ.get("NEW_WORKSPACE_LIMIT_USD", "25"))
@@ -138,7 +139,21 @@ def current_user(request: Request):
     if not ms:
         raise HTTPException(401)  # invitation was withdrawn
     pick = next((m for m in ms if m["id"] == request.cookies.get("ws")), ms[0])
-    return {"email": email, "ws": pick["id"], "role": pick["role"], "admin": is_admin(email), "workspaces": ms}
+    tr = q("SELECT max_items, used FROM trials WHERE ws=?", (pick["id"],), one=True) if email.startswith("proef:") else None
+    return {"email": email, "ws": pick["id"], "role": pick["role"], "admin": is_admin(email), "workspaces": ms,
+            "trial": dict(tr) if tr else None}
+
+
+def take_slots(ws, n):
+    """Trial workspaces may make a fixed number of items; returns how many of n may still start."""
+    with db_lock:
+        r = CON.execute("SELECT max_items, used FROM trials WHERE ws=?", (ws,)).fetchone()
+        if not r:
+            return n
+        k = max(0, min(n, r["max_items"] - r["used"]))
+        CON.execute("UPDATE trials SET used=used+? WHERE ws=?", (k, ws))
+        CON.commit()
+    return k
 
 
 def need_owner(u):
@@ -214,6 +229,17 @@ def dev_login(email: str = ""):
     return _session_response(email)
 
 
+@app.get("/t/{token}")
+def trial_link(token: str):
+    """A trial link: no Google login, straight into its own empty workspace."""
+    if not q("SELECT 1 FROM trials WHERE token=?", (token,), one=True):
+        return RedirectResponse("/login?fout=proef")
+    r = _session_response("proef:" + token)
+    r.set_cookie("ws", q("SELECT ws FROM trials WHERE token=?", (token,), one=True)["ws"], httponly=True,
+                 samesite="lax", secure=BASE_URL.startswith("https"), max_age=60 * 60 * 24 * 30)
+    return r
+
+
 @app.post("/logout")
 def logout():
     r = RedirectResponse("/login", status_code=303)
@@ -260,7 +286,8 @@ def norm_email(e):
 
 @app.get("/api/team")
 def team(u=Depends(current_user)):
-    rows = [dict(r) for r in q("SELECT email, role, added FROM members WHERE ws=? ORDER BY added", (u["ws"],))]
+    rows = [dict(r) for r in q("SELECT email, role, added FROM members WHERE ws=? AND email NOT LIKE 'proef:%' ORDER BY added",
+                               (u["ws"],))]
     return {"members": rows, "home": u["ws"] == HOME_WS, "domain": DOMAIN}
 
 
@@ -295,10 +322,11 @@ def slug(name):
 def admin_workspaces(u=Depends(current_user)):
     need_admin(u)
     m = month_start()
-    return [dict(r) for r in q("""SELECT w.id, w.name, w.brand, w.limit_usd, w.created,
+    return [dict(dict(r), url=f"{BASE_URL}/t/{r['token']}" if r["token"] else None) for r in q("""SELECT w.id, w.name, w.brand, w.limit_usd, w.created,
         (SELECT COALESCE(SUM(cost),0) FROM usage WHERE ws=w.id AND ts>=?) month,
         (SELECT COUNT(*) FROM members WHERE ws=w.id) members,
-        (SELECT COUNT(*) FROM items i JOIN batches b ON b.id=i.batch WHERE b.ws=w.id) items
+        (SELECT COUNT(*) FROM items i JOIN batches b ON b.id=i.batch WHERE b.ws=w.id) items,
+        (SELECT token FROM trials WHERE ws=w.id) token, (SELECT max_items FROM trials WHERE ws=w.id) max_items
         FROM workspaces w ORDER BY w.id!=?, w.created""", (m, HOME_WS))]
 
 
@@ -314,6 +342,19 @@ def create_ws(name: str = Form(...), owner: str = Form(""), limit: float = Form(
     if owner.strip():
         q("INSERT OR REPLACE INTO members VALUES (?,?,?,?)", (norm_email(owner), wid, "owner", time.time()))
     return {"id": wid}
+
+
+@app.post("/api/admin/trials")
+def create_trial(name: str = Form(...), items: int = Form(2), limit: float = Form(5), u=Depends(current_user)):
+    need_admin(u)
+    if not name.strip() or items < 1 or limit < 0:
+        raise HTTPException(400, "Vul een naam en een aantal items in")
+    wid = slug(name)
+    q("INSERT INTO workspaces VALUES (?,?,?,?,?)", (wid, name.strip()[:60], name.strip()[:60], limit, time.time()))
+    token = secrets.token_urlsafe(18)
+    q("INSERT INTO trials VALUES (?,?,?,?,?)", (token, wid, items, 0, time.time()))
+    q("INSERT INTO members VALUES (?,?,?,?)", ("proef:" + token, wid, "member", time.time()))
+    return {"id": wid, "url": f"{BASE_URL}/t/{token}"}
 
 
 @app.post("/api/admin/workspaces/{wid}/limit")
@@ -588,20 +629,24 @@ async def create_batch(request: Request, u=Depends(current_user)):
             loose.append((parts[-1].lower(), dst))
     if not groups and not loose:
         raise HTTPException(400, "Geen foto's gevonden (jpg, png, heic)")
+    if u["trial"] and u["trial"]["used"] >= u["trial"]["max_items"]:
+        raise HTTPException(400, f"De proef is op: je hebt al {u['trial']['max_items']} items gemaakt.")
     name = form.get("name") or time.strftime("Batch %d-%m %H:%M")
     cid = form.get("collection") or None
     if cid and not q("SELECT id FROM collections WHERE id=? AND ws=?", (cid, u["ws"]), one=True):
         cid = None
     q("INSERT INTO batches (id, name, owner, created, collection, ws) VALUES (?,?,?,?,?,?)",
       (bid, name, u["email"], time.time(), cid, u["ws"]))
-    for key, photos in sorted(groups.items()):
-        photos.sort()
+    keys = sorted(groups)
+    keys = keys[:take_slots(u["ws"], len(keys))]
+    for key in keys:
+        photos = sorted(groups[key])
         add_item(bid, os.path.splitext(key.split("/")[-1])[0], [p for _, p in photos])
     if loose:
         loose.sort()  # phone names are in shooting order, so one garment's photos are next to each other
         q("UPDATE batches SET grouping=1 WHERE id=?", (bid,))
         pool.submit(group_loose, bid, [p for _, p in loose], [n for n, _ in loose], u["ws"])
-    return {"id": bid, "items": len(groups)}
+    return {"id": bid, "items": len(keys)}
 
 
 def add_item(bid, name, photos):
@@ -620,10 +665,12 @@ def group_loose(bid, paths, names, ws):
         name_of = dict(zip(paths, names))
         for start in range(0, len(paths), 20):
             for g in pipeline.group_photos(paths[start:start + 20]):
-                add_item(bid, os.path.splitext(name_of[g[0]])[0], g)
+                if take_slots(ws, 1):
+                    add_item(bid, os.path.splitext(name_of[g[0]])[0], g)
     except pipeline.BudgetExceeded:
         for p, n in zip(paths, names):
-            add_item(bid, os.path.splitext(n)[0], [p])
+            if take_slots(ws, 1):
+                add_item(bid, os.path.splitext(n)[0], [p])
     finally:
         q("UPDATE batches SET grouping=0 WHERE id=?", (bid,))
 

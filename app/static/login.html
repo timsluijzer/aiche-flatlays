@@ -20,7 +20,7 @@
   const f = new URLSearchParams(location.search).get('fout');
   if (f) {
     const e = document.getElementById('err');
-    e.textContent = f === 'uitnodiging' || f === 'domein' ? 'Dit Google-account is nog niet uitgenodigd. Vraag om een uitnodiging en log in met precies dat adres.' : 'Inloggen mislukt, probeer het opnieuw.';
+    e.textContent = f === 'proef' ? 'Deze proeflink bestaat niet (meer).' : f === 'uitnodiging' || f === 'domein' ? 'Dit Google-account is nog niet uitgenodigd. Vraag om een uitnodiging en log in met precies dat adres.' : 'Inloggen mislukt, probeer het opnieuw.';
     e.hidden = false;
   }
 </script>

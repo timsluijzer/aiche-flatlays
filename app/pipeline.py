@@ -184,7 +184,7 @@ IMAGE 1 is a phone photo of a garment (the PRODUCT). The STYLE REFERENCES are ot
 background, light, framing and layout, never their design, labels or text.
 
 Produce a new photo of the PRODUCT as a professional flat lay:
-- Shot perfectly top-down, garment laid flat, symmetrical, neatly smoothed, centered, front side up, no hanger, no hands, no props.
+- Shot perfectly top-down, garment laid flat, symmetrical, neatly smoothed, centered, {side}, no hanger, no hands, no props.
 - Background, lighting, framing, soft shadow and colour grading exactly like the style references: seamless very light
   grey-white studio background, soft even diffused light, subtle natural soft shadow, crisp high-end catalogue look,
   portrait 2:3 frame with generous even margins.
@@ -200,8 +200,15 @@ FIDELITY IS THE TOP PRIORITY. This is a real product that will be sold:
 """
 
 
-def generate(orig, refs, details, library, extra=""):
+SIDES = {"front": "front side up",
+         "back": "BACK side up (IMAGE 1 shows the back of the garment; show the back, not the front)"}
+
+
+def generate(orig, refs, details, library, extra="", side="front", pair=None):
     parts = [{"text": "IMAGE 1 (PRODUCT):"}, img_part(orig)]
+    if pair is not None:
+        parts += [{"text": "FINISHED FLAT LAY OF THE FRONT OF THIS SAME GARMENT. The back must match it exactly in scale, "
+                           "position in the frame, silhouette, sleeve and leg placement, and colour:"}, img_part(pair, 1024)]
     for i, r in enumerate(refs, 1):
         parts += [{"text": f"STYLE REFERENCE {i}:"}, img_part(r, 1024)]
     for desc, c in details:
@@ -210,7 +217,7 @@ def generate(orig, refs, details, library, extra=""):
         parts += [{"text": f"BRAND LIBRARY - the real '{item['name']}' of this brand ({item.get('note', '')}). "
                            "Use it only where the product actually has this element, and then reproduce it exactly:"},
                   img_part(item["image"], 768)]
-    parts.append({"text": GEN_PROMPT + ("\nCORRECTIONS FROM THE PREVIOUS ATTEMPT:\n" + extra if extra else "")})
+    parts.append({"text": GEN_PROMPT.replace("{side}", SIDES.get(side, SIDES["front"])) + ("\nCORRECTIONS FROM THE PREVIOUS ATTEMPT:\n" + extra if extra else "")})
     d = call(IMAGE_MODEL, parts, {"responseModalities": ["IMAGE"],
                                   "imageConfig": {"aspectRatio": "2:3", "imageSize": "2K"}})
     for p in d["candidates"][0]["content"]["parts"]:
@@ -422,7 +429,7 @@ def finish(im):
 # ---------------------------------------------------------------- orchestration
 
 def process_item(main_path, closeup_paths, refs, library, workdir, tries=3, progress=lambda msg: None, item_id=None,
-                 note=""):
+                 note="", side="front", pair_path=None):
     """Returns dict(status='ok'|'review', result=path, log=[...])."""
     os.makedirs(workdir, exist_ok=True)
     _ctx.item = item_id
@@ -438,7 +445,8 @@ def process_item(main_path, closeup_paths, refs, library, workdir, tries=3, prog
     for t in range(1, tries + 1):
         try:
             progress(f"poging {t}: genereren")
-            gen = generate(orig, refs, details, library, extra)
+            gen = generate(orig, refs, details, library, extra, side,
+                           load(pair_path) if pair_path else None)
             gen.save(os.path.join(workdir, f"try{t}_raw.png"))
             progress(f"poging {t}: labels terugplaatsen")
             fixed, lab = fix_labels(orig, gen, library)
@@ -465,3 +473,38 @@ def process_item(main_path, closeup_paths, refs, library, workdir, tries=3, prog
     out = os.path.join(workdir, "result.jpg")
     finish(best).save(out, quality=95)
     return {"status": "review", "result": out, "log": log}
+
+
+VIEWS_PROMPT = """These are {n} phone photos of ONE garment, numbered in order. Classify each photo:
+"front" = the whole garment (or most of it) seen from the front, "back" = the whole garment seen from the back,
+"detail" = a close-up of a label, button, pocket, fabric or other detail.
+Pick at most one front and one back: if several qualify, choose the most complete, least cropped one; the rest are "detail".
+Return ONLY JSON: {{"views": ["front" | "back" | "detail", ...]}} with exactly {n} entries in photo order."""
+
+
+def classify_views(paths):
+    """Split one item's photos into front, back and close-ups. Falls back to: first photo = front."""
+    if len(paths) < 2:
+        return paths[0], None, list(paths[1:])
+    parts = []
+    for i, p in enumerate(paths, 1):
+        parts += [{"text": f"PHOTO {i}:"}, img_part(load(p), 640)]
+    parts.append({"text": VIEWS_PROMPT.format(n=len(paths))})
+    try:
+        d = call_json(parts)
+        views = (d[0] if isinstance(d, list) else d).get("views") or []
+    except BudgetExceeded:
+        raise
+    except Exception:
+        views = []
+    if len(views) != len(paths) or views.count("front") != 1 or views.count("back") > 1:
+        if len(views) == len(paths) and views.count("front") == 0 and views.count("back") == 1:
+            pass  # only a back photo; treat the back as main below
+        else:
+            return paths[0], None, list(paths[1:])
+    front = next((p for p, v in zip(paths, views) if v == "front"), None)
+    back = next((p for p, v in zip(paths, views) if v == "back"), None)
+    if front is None:
+        front, back = back, None
+    rest = [p for p in paths if p not in (front, back)]
+    return front, back, rest

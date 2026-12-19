@@ -113,3 +113,5 @@ nav button { padding: 7px 9px; }
 .match .btn.alt { gap: 6px; text-transform: none; letter-spacing: 0; font-family: inherit; }
 .match .btn.alt img.drawing { width: 48px; height: 30px; }
 .match select { flex: 1; min-width: 140px; }
+.card .pair + .pair { border-top: 1px solid var(--line); }
+.actions .side { width: 52px; }

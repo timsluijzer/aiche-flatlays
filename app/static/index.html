@@ -32,8 +32,8 @@
         <label class="btn">Mappen kiezen<input type="file" id="pickDir" webkitdirectory multiple hidden></label>
         <label class="btn">Foto's kiezen<input type="file" id="pickFiles" multiple accept="image/*,.heic,.heif" hidden></label>
       </div>
-      <p class="hint">In een map is de eerste foto (op naam) het overzicht, de rest zijn close-ups van details.<br>
-        Tip: fotografeer het hele kledingstuk eerst, daarna de labels en details.</p>
+      <p class="hint">Eén map per kledingstuk met de voorkant, de achterkant en close-ups, in willekeurige volgorde.<br>
+        De app herkent zelf welke foto de voorkant en welke de achterkant is, en maakt van beide een flatlay.</p>
     </div>
     <div class="staged" id="staged" hidden>
       <div class="row"><strong id="stagedTitle"></strong><span class="spacer"></span>
@@ -188,7 +188,7 @@ function renderStaged() {
   $('#stagedTitle').textContent = `${keys.length} kledingstuk${keys.length === 1 ? '' : 'ken'}, ${staged.length} foto's`;
   $('#stagedList').replaceChildren(...keys.map(k => {
     const n = groups[k].length;
-    return el('li', { textContent: `${k.split('/').pop()}  ·  ${n === 1 ? '1 foto' : `1 overzicht + ${n - 1} close-up${n > 2 ? 's' : ''}`}` });
+    return el('li', { textContent: `${k.split('/').pop()}  ·  ${n === 1 ? '1 foto' : `${n} foto's (voor, achter en close-ups worden herkend)`}` });
   }));
 }
 $('#start').onclick = async () => {
@@ -248,17 +248,26 @@ async function refresh() {
 let batchStyles = [];
 function styleLabel(s) { return `${s.no ? s.no + '. ' : ''}${s.name}${s.color ? ' · ' + s.color : ''}`; }
 function renderCard(it) {
-  const key = [it.id, it.status, it.progress, it.style, it.match, batchStyles.length].join('|');
+  const key = [it.id, it.status, it.progress, it.style, it.match, batchStyles.length, it.has_back, it.st_front, it.st_back, it.log.length].join('|');
   if (cards[it.id] && cards[it.id].key === key) return;
   const labels = { ok: 'Klaar', review: 'Check even', error: 'Fout', queued: 'In de wachtrij', running: 'Bezig', paused: 'Gepauzeerd (limiet)' };
   const done = ['ok', 'review'].includes(it.status);
-  const last = [...it.log].reverse().find(l => l.issues || l.error) || {};
-  const issues = it.status === 'review' ? (last.issues || []) : it.status === 'error' ? [last.error || it.progress] : [];
+  const sideIssues = side => { const st = side === 'front' ? it.st_front : it.st_back;
+    if (st !== 'review') return [];
+    const last = [...it.log].reverse().find(l => (l.side || 'front') === side && l.issues) || {};
+    return (last.issues || []).map(i => (it.has_back ? (side === 'front' ? 'Voorkant: ' : 'Achterkant: ') : '') + i); };
+  const errLast = [...it.log].reverse().find(l => l.error) || {};
+  const issues = it.status === 'error' ? [errLast.error || it.progress] : done ? [...sideIssues('front'), ...(it.has_back ? sideIssues('back') : [])] : [];
   const t = Date.now();
+  const pair = side => {
+    const has = side === 'front' ? it.st_front : it.st_back;
+    const suf = side === 'front' ? '' : '_back';
+    return el('div', { className: 'pair' },
+      el('div', { className: 'orig' }, el('img', { src: `/files/item/${it.id}/original${suf}`, loading: 'lazy', onclick: e => zoom(e.target.src) })),
+      el('div', {}, has && (done || side === 'front') ? el('img', { src: `/files/item/${it.id}/result${suf}?t=${t}`, loading: 'lazy', onclick: e => zoom(e.target.src) }) : el('div', { className: 'spin' })));
+  };
   const card = el('div', { className: 'card' },
-    el('div', { className: 'pair' },
-      el('div', { className: 'orig' }, el('img', { src: `/files/item/${it.id}/original`, loading: 'lazy', onclick: e => zoom(e.target.src) })),
-      el('div', {}, done ? el('img', { src: `/files/item/${it.id}/result?t=${t}`, loading: 'lazy', onclick: e => zoom(e.target.src) }) : el('div', { className: 'spin' }))),
+    pair('front'), it.has_back ? pair('back') : '',
     el('div', { className: 'meta' },
       el('div', { className: 'row' },
         el('strong', { textContent: it.name }),
@@ -304,16 +313,24 @@ function styleRow(it) {
 }
 function actionsRow(it) {
   const note = el('input', { type: 'text', placeholder: 'Opmerking, bijv. "label klopt niet"', value: it.note || '' });
-  const file = el('input', { type: 'file', accept: 'image/*,.psd,.heic', hidden: true, onchange: async () => {
-    const fd = new FormData(); fd.append('file', file.files[0]);
-    try { await api(`/api/items/${it.id}/upload`, { method: 'POST', body: fd }); refresh(); } catch (e) { alert(e.message); } } });
+  const sides = it.has_back ? [['front', 'Voor'], ['back', 'Achter']] : [['front', '']];
+  const which = it.has_back ? el('select', {}, el('option', { value: 'both', textContent: 'Beide kanten' }),
+    el('option', { value: 'front', textContent: 'Alleen voorkant' }), el('option', { value: 'back', textContent: 'Alleen achterkant' })) : '';
+  const sideTools = ([side, label]) => {
+    const file = el('input', { type: 'file', accept: 'image/*,.psd,.heic', hidden: true, onchange: async () => {
+      const fd = new FormData(); fd.append('file', file.files[0]); fd.append('side', side);
+      try { await api(`/api/items/${it.id}/upload`, { method: 'POST', body: fd }); refresh(); } catch (e) { alert(e.message); } } });
+    const suf = side === 'back' ? '_back' : '';
+    return el('div', { className: 'row' },
+      label ? el('span', { className: 'small muted side', textContent: label }) : '',
+      el('a', { className: 'btn small', textContent: 'Download', title: 'Download om in Photoshop te bewerken', href: `/files/item/${it.id}/result${suf}`, download: `${it.name}${side === 'back' ? '_achter' : ''}.jpg` }),
+      el('label', { className: 'btn small' }, 'Eigen versie', file));
+  };
   return el('div', { className: 'actions' },
-    el('div', { className: 'row' }, note, el('button', { className: 'btn small', textContent: 'Opnieuw', onclick: () => retry(it.id, note.value) })),
-    el('div', { className: 'row' },
-      el('a', { className: 'btn small', textContent: 'Download voor Photoshop', href: `/files/item/${it.id}/result`, download: `${it.name}.jpg` }),
-      el('label', { className: 'btn small' }, 'Eigen versie uploaden', file)));
+    el('div', { className: 'row' }, note, which, el('button', { className: 'btn small', textContent: 'Opnieuw', onclick: () => retry(it.id, note.value, which ? which.value : 'both') })),
+    ...sides.map(sideTools));
 }
-async function retry(id, note = '') { const fd = new FormData(); fd.append('note', note);
+async function retry(id, note = '', side = 'both') { const fd = new FormData(); fd.append('note', note); fd.append('side', side);
   await api(`/api/items/${id}/retry`, { method: 'POST', body: fd }); clearInterval(timer); await refresh(); timer = setInterval(refresh, 4000); }
 function zoom(src) { const lb = el('div', { className: 'lightbox', onclick: () => lb.remove() }, el('img', { src })); document.body.append(lb); }
 

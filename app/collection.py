@@ -103,7 +103,7 @@ def contact_sheets(styles, cols=6, rows=6, tile=(300, 190)):
     return sheets
 
 
-SHORTLIST_PROMPT = """The first image is a studio photo of one garment. The other images are numbered technical
+SHORTLIST_PROMPT = """The first image is a studio photo of one garment (maybe followed by its back). The other images are numbered technical
 drawings (front and back) of every style in this collection; the number is printed in red above each drawing.
 Which drawings could show this garment? Compare silhouette, pockets, seams, panels, collar, closures and
 graphic placement; ignore colour differences between drawing and photo.
@@ -120,7 +120,7 @@ If the deciding detail is not visible in the photos (e.g. only the back differs 
 Return ONLY JSON: {{"number": n or null, "sure": true/false, "why": "one short sentence in Dutch"}}"""
 
 
-def match_by_drawing(result_path, styles, original_path=None, closeup_paths=()):
+def match_by_drawing(result_path, styles, original_path=None, closeup_paths=(), back_path=None):
     """Two steps: shortlist from contact sheets of the whole collection, then a close look at the shortlist
     with the original photo. Returns (style or None, sure, why, shortlist ids)."""
     sheets = contact_sheets(styles)
@@ -129,7 +129,10 @@ def match_by_drawing(result_path, styles, original_path=None, closeup_paths=()):
     by_id = {str(s["id"]): s for s in styles}
     cats = ", ".join(sorted({s["category"] for s in styles if s["category"]}))
     result = pipeline.load(result_path)
+    back = pipeline.load(back_path) if back_path else None
     parts = [{"text": "STUDIO PHOTO:"}, pipeline.img_part(result, 1024)]
+    if back is not None:
+        parts += [{"text": "BACK OF THE SAME GARMENT:"}, pipeline.img_part(back, 1024)]
     for i, sh in enumerate(sheets, 1):
         parts += [{"text": f"DRAWINGS {i}:"}, pipeline.img_part(sh, 1800)]
     parts.append({"text": SHORTLIST_PROMPT.format(cats=cats)})
@@ -142,6 +145,8 @@ def match_by_drawing(result_path, styles, original_path=None, closeup_paths=()):
     ids = [x["id"] for x in shortlist]
 
     parts = [{"text": "STUDIO PHOTO OF THE GARMENT:"}, pipeline.img_part(result, 1400)]
+    if back is not None:
+        parts += [{"text": "BACK OF THE SAME GARMENT:"}, pipeline.img_part(back, 1400)]
     if original_path:
         parts += [{"text": "ORIGINAL PHONE PHOTO OF THE SAME GARMENT:"}, pipeline.img_part(pipeline.load(original_path), 1400)]
     for p in list(closeup_paths)[:4]:

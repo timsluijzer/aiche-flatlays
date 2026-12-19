@@ -61,7 +61,9 @@ CREATE TABLE IF NOT EXISTS styles (id INTEGER PRIMARY KEY AUTOINCREMENT, collect
 """)
 # columns added after the first release
 for table, col in [("batches", "collection TEXT"), ("items", "style INTEGER"), ("items", "match TEXT"),
-                   ("items", "note TEXT"), ("items", "cands TEXT"), ("items", "why TEXT")]:
+                   ("items", "note TEXT"), ("items", "cands TEXT"), ("items", "why TEXT"),
+                   ("items", "back TEXT"), ("items", "result_back TEXT"), ("items", "st_front TEXT"),
+                   ("items", "st_back TEXT"), ("items", "views INTEGER")]:
     try:
         CON.execute(f"ALTER TABLE {table} ADD COLUMN {col}")
     except sqlite3.OperationalError:
@@ -294,20 +296,47 @@ def style_refs():
     return [pipeline.load(os.path.join(d, f)) for f in sorted(os.listdir(d)) if f.lower().endswith(IMG_EXT)]
 
 
-def run_item(item_id):
+RANK = {"ok": 0, "review": 1, "error": 2}
+
+
+def combined(*states):
+    states = [x for x in states if x]
+    return max(states, key=lambda x: RANK.get(x, 3)) if states else "error"
+
+
+def run_item(item_id, sides=("front", "back")):
     it = q("SELECT * FROM items WHERE id=?", (item_id,), one=True)
     if not it:
         return
     q("UPDATE items SET status='running', progress='starten' WHERE id=?", (item_id,))
+    setp = lambda m: q("UPDATE items SET progress=? WHERE id=?", (m, item_id))
     try:
-        res = pipeline.process_item(
-            it["main"], json.loads(it["closeups"]), style_refs(), library_items(),
-            os.path.join(DATA, "work", item_id), tries=TRIES,
-            progress=lambda m: q("UPDATE items SET progress=? WHERE id=?", (m, item_id)), item_id=item_id,
-            note=it["note"] or "")
-        q("UPDATE items SET status=?, progress='', result=?, log=? WHERE id=?",
-          (res["status"], res["result"], json.dumps(res["log"]), item_id))
-        if res["result"]:
+        pipeline._ctx.item = item_id
+        if not it["views"]:
+            # one folder may hold front, back and close-ups in any order
+            setp("voor- en achterkant herkennen")
+            front, back, rest = pipeline.classify_views([it["main"]] + json.loads(it["closeups"]))
+            q("UPDATE items SET main=?, back=?, closeups=?, views=1 WHERE id=?", (front, back, json.dumps(rest), item_id))
+            it = q("SELECT * FROM items WHERE id=?", (item_id,), one=True)
+        log = [l for l in json.loads(it["log"] or "[]") if l.get("side") not in sides and "error" not in l]
+        work = os.path.join(DATA, "work", item_id)
+        closeups = json.loads(it["closeups"])
+        for side in sides:
+            src = it["main"] if side == "front" else it["back"]
+            if not src:
+                continue
+            pair = it["result"] if side == "back" and it["result"] and os.path.exists(it["result"]) else None
+            res = pipeline.process_item(
+                src, closeups, style_refs(), library_items(), os.path.join(work, side), tries=TRIES,
+                progress=lambda m, side=side: setp(("achterkant: " if side == "back" else ("voorkant: " if it["back"] else "")) + m),
+                item_id=item_id, note=it["note"] or "", side=side, pair_path=pair)
+            log += [dict(l, side=side) for l in res["log"]]
+            col, st = ("result", "st_front") if side == "front" else ("result_back", "st_back")
+            q(f"UPDATE items SET {col}=?, {st}=?, log=? WHERE id=?", (res["result"], res["status"], json.dumps(log), item_id))
+            it = q("SELECT * FROM items WHERE id=?", (item_id,), one=True)
+        status = combined(it["st_front"], it["st_back"] if it["back"] else None)
+        q("UPDATE items SET status=?, progress='' WHERE id=?", (status, item_id))
+        if it["result"] and it["match"] != "hand":
             match_item(item_id)
     except pipeline.BudgetExceeded:
         q("UPDATE items SET status='paused', progress='maandlimiet bereikt' WHERE id=?", (item_id,))
@@ -334,7 +363,9 @@ def match_item(item_id):
         q("UPDATE items SET progress='koppelen aan Excel' WHERE id=?", (item_id,))
         pipeline._ctx.item = item_id
         try:
-            s, sure, why, cands = collection.match_by_drawing(it["result"], styles, it["main"], json.loads(it["closeups"]))
+            s, sure, why, cands = collection.match_by_drawing(
+                it["result"], styles, it["main"], json.loads(it["closeups"]),
+                back_path=it["result_back"] if it["result_back"] and os.path.exists(it["result_back"]) else it["back"])
         except pipeline.BudgetExceeded:
             raise
         except Exception:
@@ -409,7 +440,8 @@ def get_batch(bid: str, u=Depends(current_user)):
     items = [{"id": r["id"], "name": r["name"], "status": r["status"], "progress": r["progress"],
               "closeups": len(json.loads(r["closeups"])), "log": json.loads(r["log"] or "[]"),
               "style": r["style"], "match": r["match"], "note": r["note"] or "", "why": r["why"] or "",
-              "cands": json.loads(r["cands"] or "[]")}
+              "cands": json.loads(r["cands"] or "[]"), "has_back": bool(r["back"]),
+              "st_front": r["st_front"] or (r["status"] if r["result"] else None), "st_back": r["st_back"]}
              for r in q("SELECT * FROM items WHERE batch=? ORDER BY name", (bid,))]
     cost = q("SELECT COALESCE(SUM(cost),0) c FROM usage WHERE batch=?", (bid,), one=True)["c"]
     styles = [{"id": s["id"], "no": s["no"], "name": s["name"], "color": s["color"], "drawing": bool(s["drawing"])}
@@ -427,18 +459,18 @@ def delete_batch(bid: str, u=Depends(current_user)):
 
 
 @app.post("/api/items/{iid}/retry")
-def retry(iid: str, note: str = Form(""), u=Depends(current_user)):
+def retry(iid: str, note: str = Form(""), side: str = Form("both"), u=Depends(current_user)):
     it = q("SELECT id FROM items WHERE id=?", (iid,), one=True)
     if not it:
         raise HTTPException(404)
-    q("UPDATE items SET status='queued', progress='in de wachtrij', result=NULL, note=? WHERE id=?",
-      (note.strip()[:500], iid))
-    pool.submit(run_item, iid)
+    sides = ("front",) if side == "front" else ("back",) if side == "back" else ("front", "back")
+    q("UPDATE items SET status='queued', progress='in de wachtrij', note=? WHERE id=?", (note.strip()[:500], iid))
+    pool.submit(run_item, iid, sides)
     return {"ok": True}
 
 
 @app.post("/api/items/{iid}/upload")
-async def upload_own(iid: str, file: UploadFile = File(...), u=Depends(current_user)):
+async def upload_own(iid: str, file: UploadFile = File(...), side: str = Form("front"), u=Depends(current_user)):
     """The team's own (Photoshop) version replaces the AI result and counts as final."""
     it = q("SELECT * FROM items WHERE id=?", (iid,), one=True)
     if not it:
@@ -456,8 +488,12 @@ async def upload_own(iid: str, file: UploadFile = File(...), u=Depends(current_u
         raise HTTPException(400, "Geen geldige afbeelding")
     out = os.path.join(d, f"own_{int(time.time())}.jpg")
     im.save(out, quality=95)
-    log = json.loads(it["log"] or "[]") + [{"own_upload": u["email"], "ts": time.time()}]
-    q("UPDATE items SET status='ok', progress='', result=?, log=? WHERE id=?", (out, json.dumps(log), iid))
+    side = "back" if side == "back" else "front"
+    log = json.loads(it["log"] or "[]") + [{"own_upload": u["email"], "ts": time.time(), "side": side}]
+    col, st = ("result", "st_front") if side == "front" else ("result_back", "st_back")
+    q(f"UPDATE items SET {col}=?, {st}='ok', progress='', log=? WHERE id=?", (out, json.dumps(log), iid))
+    it = q("SELECT * FROM items WHERE id=?", (iid,), one=True)
+    q("UPDATE items SET status=? WHERE id=?", (combined(it["st_front"] or it["status"], it["st_back"] if it["back"] else None), iid))
     if not it["style"]:
         pool.submit(match_item, iid)
     return {"ok": True}
@@ -539,10 +575,11 @@ def item_file(iid: str, kind: str, u=Depends(current_user)):
     it = q("SELECT * FROM items WHERE id=?", (iid,), one=True)
     if not it:
         raise HTTPException(404)
-    path = it["result"] if kind == "result" else it["main"]
+    path = {"result": it["result"], "result_back": it["result_back"], "original": it["main"],
+            "original_back": it["back"]}.get(kind)
     if not path or not os.path.exists(path):
         raise HTTPException(404)
-    if kind == "original" and path.lower().endswith((".heic", ".heif")):
+    if kind.startswith("original") and path.lower().endswith((".heic", ".heif")):
         im = pipeline.load(path)
         im.thumbnail((1600, 1600))
         buf = io.BytesIO()
@@ -566,10 +603,13 @@ def batch_zip(bid: str, which: str = "ok", u=Depends(current_user)):
                     base = safe("_".join(p for p in parts if p).replace(" ", "-"))
                 else:
                     base = safe(r["name"])
-                fn, k = f"{folder}{base}.jpg", 2
-                while fn in z.namelist():
-                    fn, k = f"{folder}{base}_{k}.jpg", k + 1
-                z.write(r["result"], fn)
+                for path, suffix in ((r["result"], "_voor" if r["result_back"] else ""), (r["result_back"], "_achter")):
+                    if not path or not os.path.exists(path):
+                        continue
+                    fn, k = f"{folder}{base}{suffix}.jpg", 2
+                    while fn in z.namelist():
+                        fn, k = f"{folder}{base}{suffix}_{k}.jpg", k + 1
+                    z.write(path, fn)
     buf.seek(0)
     return StreamingResponse(buf, media_type="application/zip",
                              headers={"Content-Disposition": f'attachment; filename="flatlays-{bid}.zip"'})

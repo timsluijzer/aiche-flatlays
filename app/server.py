@@ -1,0 +1,348 @@
+"""Flatlay web app: team login, drag-and-drop batches, brand library, results + zip."""
+import base64
+import io
+import json
+import os
+import re
+import secrets
+import sqlite3
+import threading
+import time
+import urllib.parse
+import urllib.request
+import uuid
+import zipfile
+from concurrent.futures import ThreadPoolExecutor
+
+from fastapi import Depends, FastAPI, File, Form, HTTPException, Request, UploadFile
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse, StreamingResponse
+from fastapi.staticfiles import StaticFiles
+from itsdangerous import BadSignature, URLSafeTimedSerializer
+
+from . import pipeline
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+DATA = os.environ.get("DATA_DIR", os.path.join(HERE, "..", "data"))
+WORKERS = int(os.environ.get("WORKERS", "8"))
+TRIES = int(os.environ.get("TRIES", "3"))
+SECRET = os.environ.get("SECRET_KEY") or secrets.token_hex(32)
+IMG_EXT = (".jpg", ".jpeg", ".png", ".webp", ".heic", ".heif")
+os.makedirs(os.path.join(DATA, "uploads"), exist_ok=True)
+os.makedirs(os.path.join(DATA, "library"), exist_ok=True)
+
+app = FastAPI()
+app.mount("/static", StaticFiles(directory=os.path.join(HERE, "static")), name="static")
+signer = URLSafeTimedSerializer(SECRET, salt="session")
+pool = ThreadPoolExecutor(WORKERS)
+db_lock = threading.Lock()
+
+
+# ------------------------------------------------------------------ database
+
+def db():
+    con = sqlite3.connect(os.path.join(DATA, "app.db"), check_same_thread=False)
+    con.row_factory = sqlite3.Row
+    return con
+
+
+CON = db()
+CON.executescript("""
+CREATE TABLE IF NOT EXISTS batches (id TEXT PRIMARY KEY, name TEXT, owner TEXT, created REAL);
+CREATE TABLE IF NOT EXISTS items (id TEXT PRIMARY KEY, batch TEXT, name TEXT, main TEXT, closeups TEXT,
+  status TEXT, progress TEXT, result TEXT, log TEXT, created REAL);
+CREATE TABLE IF NOT EXISTS library (id TEXT PRIMARY KEY, name TEXT, note TEXT, path TEXT, created REAL);
+""")
+
+
+def q(sql, args=(), one=False):
+    with db_lock:
+        cur = CON.execute(sql, args)
+        CON.commit()
+        rows = cur.fetchall()
+    return (rows[0] if rows else None) if one else rows
+
+
+GOOGLE_ID = os.environ.get("GOOGLE_CLIENT_ID", "")
+GOOGLE_SECRET = os.environ.get("GOOGLE_CLIENT_SECRET", "")
+DOMAIN = os.environ.get("ALLOWED_DOMAIN", "aiche.world").lower()
+BASE_URL = os.environ.get("BASE_URL", "http://localhost:8000").rstrip("/")
+DEV_LOGIN = os.environ.get("DEV_LOGIN") == "1"  # local testing only
+
+
+# ------------------------------------------------------------------ auth (Google, one domain)
+
+def current_user(request: Request):
+    tok = request.cookies.get("session")
+    if not tok:
+        raise HTTPException(401)
+    try:
+        email = signer.loads(tok, max_age=60 * 60 * 24 * 30)
+    except BadSignature:
+        raise HTTPException(401)
+    return {"email": email}
+
+
+@app.exception_handler(401)
+async def unauth(request: Request, exc):
+    if request.url.path.startswith("/api") or request.url.path.startswith("/files"):
+        return JSONResponse({"error": "login"}, status_code=401)
+    return RedirectResponse("/login")
+
+
+@app.get("/login", response_class=HTMLResponse)
+def login_page():
+    return open(os.path.join(HERE, "static", "login.html")).read()
+
+
+def _session_response(email):
+    r = RedirectResponse("/", status_code=303)
+    r.set_cookie("session", signer.dumps(email), httponly=True, samesite="lax",
+                 secure=BASE_URL.startswith("https"), max_age=60 * 60 * 24 * 30)
+    return r
+
+
+@app.get("/auth/google")
+def google_start():
+    state = secrets.token_urlsafe(16)
+    params = urllib.parse.urlencode({
+        "client_id": GOOGLE_ID, "redirect_uri": BASE_URL + "/auth/callback", "response_type": "code",
+        "scope": "openid email", "hd": DOMAIN, "state": state, "prompt": "select_account"})
+    r = RedirectResponse("https://accounts.google.com/o/oauth2/v2/auth?" + params)
+    r.set_cookie("oauth_state", state, httponly=True, samesite="lax", max_age=600, secure=BASE_URL.startswith("https"))
+    return r
+
+
+@app.get("/auth/callback")
+def google_callback(request: Request, code: str = "", state: str = ""):
+    if not code or not state or state != request.cookies.get("oauth_state"):
+        return RedirectResponse("/login?fout=1")
+    data = urllib.parse.urlencode({"code": code, "client_id": GOOGLE_ID, "client_secret": GOOGLE_SECRET,
+                                   "redirect_uri": BASE_URL + "/auth/callback",
+                                   "grant_type": "authorization_code"}).encode()
+    try:
+        with urllib.request.urlopen("https://oauth2.googleapis.com/token", data=data, timeout=20) as r:
+            tok = json.load(r)
+        # id_token came straight from Google over TLS; its payload can be read directly
+        payload = tok["id_token"].split(".")[1]
+        claims = json.loads(base64.urlsafe_b64decode(payload + "=" * (-len(payload) % 4)))
+    except Exception:
+        return RedirectResponse("/login?fout=1")
+    email = str(claims.get("email", "")).lower()
+    if (claims.get("aud") != GOOGLE_ID or not claims.get("email_verified")
+            or claims.get("hd", "").lower() != DOMAIN or not email.endswith("@" + DOMAIN)):
+        return RedirectResponse("/login?fout=domein")
+    return _session_response(email)
+
+
+@app.get("/auth/dev")
+def dev_login():
+    if not DEV_LOGIN:
+        raise HTTPException(404)
+    return _session_response("test@" + DOMAIN)
+
+
+@app.post("/logout")
+def logout():
+    r = RedirectResponse("/login", status_code=303)
+    r.delete_cookie("session")
+    return r
+
+
+@app.get("/", response_class=HTMLResponse)
+def index(u=Depends(current_user)):
+    return open(os.path.join(HERE, "static", "index.html")).read()
+
+
+@app.get("/api/me")
+def me(u=Depends(current_user)):
+    return u
+
+
+# ------------------------------------------------------------------ brand library
+
+def library_items():
+    out = []
+    for r in q("SELECT * FROM library ORDER BY created"):
+        try:
+            out.append({"name": r["name"], "note": r["note"] or "", "image": pipeline.load(r["path"])})
+        except Exception:
+            pass
+    return out
+
+
+@app.get("/api/library")
+def get_library(u=Depends(current_user)):
+    return [{"id": r["id"], "name": r["name"], "note": r["note"]} for r in q("SELECT * FROM library ORDER BY created")]
+
+
+@app.post("/api/library")
+async def add_library(name: str = Form(...), note: str = Form(""), file: UploadFile = File(...), u=Depends(current_user)):
+    lid = uuid.uuid4().hex[:12]
+    ext = os.path.splitext(file.filename or "")[1].lower() or ".jpg"
+    path = os.path.join(DATA, "library", lid + ext)
+    with open(path, "wb") as f:
+        f.write(await file.read())
+    try:
+        pipeline.load(path)
+    except Exception:
+        os.remove(path)
+        raise HTTPException(400, "Geen geldige afbeelding")
+    q("INSERT INTO library VALUES (?,?,?,?,?)", (lid, name.strip(), note.strip(), path, time.time()))
+    return {"id": lid}
+
+
+@app.delete("/api/library/{lid}")
+def del_library(lid: str, u=Depends(current_user)):
+    r = q("SELECT path FROM library WHERE id=?", (lid,), one=True)
+    if r:
+        q("DELETE FROM library WHERE id=?", (lid,))
+        try:
+            os.remove(r["path"])
+        except OSError:
+            pass
+    return {"ok": True}
+
+
+@app.get("/files/library/{lid}")
+def library_file(lid: str, u=Depends(current_user)):
+    r = q("SELECT path FROM library WHERE id=?", (lid,), one=True)
+    if not r:
+        raise HTTPException(404)
+    return FileResponse(r["path"])
+
+
+# ------------------------------------------------------------------ batches
+
+def style_refs():
+    d = os.path.join(HERE, "static", "refs")
+    return [pipeline.load(os.path.join(d, f)) for f in sorted(os.listdir(d)) if f.lower().endswith(IMG_EXT)]
+
+
+def run_item(item_id):
+    it = q("SELECT * FROM items WHERE id=?", (item_id,), one=True)
+    if not it:
+        return
+    q("UPDATE items SET status='running', progress='starten' WHERE id=?", (item_id,))
+    try:
+        res = pipeline.process_item(
+            it["main"], json.loads(it["closeups"]), style_refs(), library_items(),
+            os.path.join(DATA, "work", item_id), tries=TRIES,
+            progress=lambda m: q("UPDATE items SET progress=? WHERE id=?", (m, item_id)))
+        q("UPDATE items SET status=?, progress='', result=?, log=? WHERE id=?",
+          (res["status"], res["result"], json.dumps(res["log"]), item_id))
+    except Exception as e:
+        q("UPDATE items SET status='error', progress=?, log=? WHERE id=?",
+          (str(e)[:200], json.dumps([{"error": str(e)[:500]}]), item_id))
+
+
+def safe(name):
+    return re.sub(r"[^A-Za-z0-9._-]+", "_", name)[:80] or "item"
+
+
+@app.post("/api/batches")
+async def create_batch(request: Request, u=Depends(current_user)):
+    """multipart: files[] with paths[] (relative path, 'map/foto.jpg' groups photos into one item)."""
+    form = await request.form()
+    files, paths = form.getlist("files"), form.getlist("paths")
+    if not files:
+        raise HTTPException(400, "Geen foto's")
+    bid = uuid.uuid4().hex[:12]
+    bdir = os.path.join(DATA, "uploads", bid)
+    os.makedirs(bdir)
+    groups = {}
+    for i, f in enumerate(files):
+        rel = paths[i] if i < len(paths) and paths[i] else f.filename
+        parts = [p for p in rel.replace("\\", "/").split("/") if p]
+        if not parts[-1].lower().endswith(IMG_EXT) or parts[-1].startswith("."):
+            continue
+        # photos in the same (deepest) folder form one item; loose photos are an item each
+        key = "/".join(parts[:-1]) if len(parts) > 1 else parts[-1]
+        dst = os.path.join(bdir, uuid.uuid4().hex[:8] + "_" + safe(parts[-1]))
+        with open(dst, "wb") as out:
+            out.write(await f.read())
+        groups.setdefault(key, []).append((parts[-1].lower(), dst))
+    if not groups:
+        raise HTTPException(400, "Geen foto's gevonden (jpg, png, heic)")
+    name = form.get("name") or time.strftime("Batch %d-%m %H:%M")
+    q("INSERT INTO batches VALUES (?,?,?,?)", (bid, name, u["email"], time.time()))
+    for key, photos in sorted(groups.items()):
+        photos.sort()  # first photo (e.g. IMG_0001) is the overview, the rest are close-ups
+        iid = uuid.uuid4().hex[:12]
+        q("INSERT INTO items VALUES (?,?,?,?,?,?,?,?,?,?)",
+          (iid, bid, os.path.splitext(key.split("/")[-1])[0], photos[0][1], json.dumps([p for _, p in photos[1:]]),
+           "queued", "in de wachtrij", None, "[]", time.time()))
+        pool.submit(run_item, iid)
+    return {"id": bid, "items": len(groups)}
+
+
+@app.get("/api/batches")
+def list_batches(u=Depends(current_user)):
+    rows = q("""SELECT b.*, COUNT(i.id) n, SUM(i.status='ok') ok, SUM(i.status='review') review,
+                SUM(i.status IN ('queued','running')) busy, SUM(i.status='error') err
+                FROM batches b LEFT JOIN items i ON i.batch=b.id GROUP BY b.id ORDER BY b.created DESC LIMIT 100""")
+    return [dict(r) for r in rows]
+
+
+@app.get("/api/batches/{bid}")
+def get_batch(bid: str, u=Depends(current_user)):
+    b = q("SELECT * FROM batches WHERE id=?", (bid,), one=True)
+    if not b:
+        raise HTTPException(404)
+    items = [{"id": r["id"], "name": r["name"], "status": r["status"], "progress": r["progress"],
+              "closeups": len(json.loads(r["closeups"])), "log": json.loads(r["log"] or "[]")}
+             for r in q("SELECT * FROM items WHERE batch=? ORDER BY name", (bid,))]
+    return {"batch": dict(b), "items": items}
+
+
+@app.delete("/api/batches/{bid}")
+def delete_batch(bid: str, u=Depends(current_user)):
+    q("DELETE FROM items WHERE batch=?", (bid,))
+    q("DELETE FROM batches WHERE id=?", (bid,))
+    return {"ok": True}
+
+
+@app.post("/api/items/{iid}/retry")
+def retry(iid: str, u=Depends(current_user)):
+    it = q("SELECT id FROM items WHERE id=?", (iid,), one=True)
+    if not it:
+        raise HTTPException(404)
+    q("UPDATE items SET status='queued', progress='in de wachtrij', result=NULL WHERE id=?", (iid,))
+    pool.submit(run_item, iid)
+    return {"ok": True}
+
+
+@app.get("/files/item/{iid}/{kind}")
+def item_file(iid: str, kind: str, u=Depends(current_user)):
+    it = q("SELECT * FROM items WHERE id=?", (iid,), one=True)
+    if not it:
+        raise HTTPException(404)
+    path = it["result"] if kind == "result" else it["main"]
+    if not path or not os.path.exists(path):
+        raise HTTPException(404)
+    if kind == "original" and path.lower().endswith((".heic", ".heif")):
+        im = pipeline.load(path)
+        im.thumbnail((1600, 1600))
+        buf = io.BytesIO()
+        im.save(buf, "JPEG", quality=85)
+        return StreamingResponse(io.BytesIO(buf.getvalue()), media_type="image/jpeg")
+    return FileResponse(path)
+
+
+@app.get("/api/batches/{bid}/zip")
+def batch_zip(bid: str, which: str = "ok", u=Depends(current_user)):
+    states = ("ok",) if which == "ok" else ("ok", "review")
+    rows = q("SELECT * FROM items WHERE batch=? AND result IS NOT NULL", (bid,))
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", zipfile.ZIP_STORED) as z:
+        for r in rows:
+            if r["status"] in states and os.path.exists(r["result"]):
+                folder = "" if r["status"] == "ok" else "check-even/"
+                z.write(r["result"], f"{folder}{safe(r['name'])}.jpg")
+    buf.seek(0)
+    return StreamingResponse(buf, media_type="application/zip",
+                             headers={"Content-Disposition": f'attachment; filename="flatlays-{bid}.zip"'})
+
+
+# resume work that was interrupted by a restart
+for r in q("SELECT id FROM items WHERE status IN ('queued','running')"):
+    pool.submit(run_item, r["id"])

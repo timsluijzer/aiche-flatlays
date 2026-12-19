@@ -1,0 +1,234 @@
+<!DOCTYPE html>
+<html lang="nl">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Flatlays</title>
+<link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+<header>
+  <span class="brand">FLATLAYS</span>
+  <nav>
+    <button data-tab="new" class="active">Nieuwe batch</button>
+    <button data-tab="batches">Batches</button>
+    <button data-tab="library">Merkbibliotheek</button>
+  </nav>
+  <span class="who" id="who"></span>
+  <form method="post" action="/logout"><button class="btn small">Uitloggen</button></form>
+</header>
+
+<main class="app">
+  <!-- new batch -->
+  <section id="tab-new">
+    <div class="drop" id="drop">
+      <strong>Sleep hier je mappen of foto's in</strong>
+      <span class="muted">Eén map per kledingstuk. Losse foto's worden elk een eigen item.</span>
+      <div class="row" style="justify-content:center;margin-top:16px">
+        <label class="btn">Mappen kiezen<input type="file" id="pickDir" webkitdirectory multiple hidden></label>
+        <label class="btn">Foto's kiezen<input type="file" id="pickFiles" multiple accept="image/*,.heic,.heif" hidden></label>
+      </div>
+      <p class="hint">In een map is de eerste foto (op naam) het overzicht, de rest zijn close-ups van details.<br>
+        Tip: fotografeer het hele kledingstuk eerst, daarna de labels en details.</p>
+    </div>
+    <div class="staged" id="staged" hidden>
+      <div class="row"><strong id="stagedTitle"></strong><span class="spacer"></span>
+        <button class="btn small" id="clear">Leegmaken</button>
+        <button class="btn primary" id="start">Start</button></div>
+      <ul id="stagedList"></ul>
+    </div>
+  </section>
+
+  <!-- batches -->
+  <section id="tab-batches" hidden>
+    <div id="batchList" class="list"></div>
+    <div id="batchView" hidden>
+      <div class="row">
+        <button class="btn small" id="back">← Alle batches</button>
+        <h2 id="bvTitle" style="margin:0 0 0 8px"></h2>
+        <span class="spacer"></span>
+        <span class="muted small" id="bvStats"></span>
+        <a class="btn small" id="zipOk">Download goedgekeurd</a>
+        <a class="btn small" id="zipAll">Download alles</a>
+      </div>
+      <div class="grid" id="items"></div>
+    </div>
+  </section>
+
+  <!-- library -->
+  <section id="tab-library" hidden>
+    <h2>Merkbibliotheek</h2>
+    <p class="muted">Scherpe foto's of scans van jullie echte labels, patches, knopen en andere vaste details.
+      Elke flatlay wordt hiertegen gemaakt en gecontroleerd. Platte labels en patches worden letterlijk teruggeplakt.
+      Fotografeer recht van boven, label vult het beeld.</p>
+    <form class="add" id="libForm">
+      <label>Naam<input type="text" name="name" required placeholder="Neklabel AICHE"></label>
+      <label>Omschrijving (optioneel)<input type="text" name="note" placeholder="Wit geweven, zwarte letters, in de nek"></label>
+      <label>Foto<input type="file" name="file" accept="image/*,.heic,.heif" required></label>
+      <button class="btn primary">Toevoegen</button>
+    </form>
+    <div class="lib" id="lib"></div>
+  </section>
+</main>
+
+<script>
+const $ = s => document.querySelector(s);
+const el = (tag, props = {}, ...kids) => { const e = Object.assign(document.createElement(tag), props); kids.forEach(k => e.append(k)); return e; };
+const IMG = /\.(jpe?g|png|webp|heic|heif)$/i;
+let staged = [];   // {file, path}
+let current = null, timer = null;
+
+async function api(url, opts) {
+  const r = await fetch(url, opts);
+  if (r.status === 401) { location.href = '/login'; throw new Error('login'); }
+  if (!r.ok) throw new Error((await r.json().catch(() => ({}))).detail || r.statusText);
+  return r.json();
+}
+
+// ---- tabs
+document.querySelectorAll('nav button').forEach(b => b.onclick = () => show(b.dataset.tab));
+function show(tab) {
+  document.querySelectorAll('nav button').forEach(b => b.classList.toggle('active', b.dataset.tab === tab));
+  ['new', 'batches', 'library'].forEach(t => $('#tab-' + t).hidden = t !== tab);
+  clearInterval(timer);
+  if (tab === 'batches') current ? openBatch(current) : loadBatches();
+  if (tab === 'library') loadLibrary();
+}
+
+// ---- staging (drag & drop with folders)
+function readEntry(entry, path) {
+  return new Promise(res => {
+    if (entry.isFile) entry.file(f => res([{ file: f, path: path + f.name }]), () => res([]));
+    else if (entry.isDirectory) {
+      const reader = entry.createReader(), all = [];
+      const next = () => reader.readEntries(async ents => {
+        if (!ents.length) { const nested = await Promise.all(all.map(e => readEntry(e, path + entry.name + '/'))); res(nested.flat()); }
+        else { all.push(...ents); next(); }
+      }, () => res([]));
+      next();
+    } else res([]);
+  });
+}
+const drop = $('#drop');
+drop.addEventListener('dragover', e => { e.preventDefault(); drop.classList.add('over'); });
+drop.addEventListener('dragleave', () => drop.classList.remove('over'));
+drop.addEventListener('drop', async e => {
+  e.preventDefault(); drop.classList.remove('over');
+  const entries = [...e.dataTransfer.items].map(i => i.webkitGetAsEntry && i.webkitGetAsEntry()).filter(Boolean);
+  const files = (await Promise.all(entries.map(en => readEntry(en, '')))).flat();
+  addStaged(files);
+});
+$('#pickDir').addEventListener('change', e => addStaged([...e.target.files].map(f => ({ file: f, path: f.webkitRelativePath || f.name }))));
+$('#pickFiles').addEventListener('change', e => addStaged([...e.target.files].map(f => ({ file: f, path: f.name }))));
+$('#clear').onclick = () => { staged = []; renderStaged(); };
+
+function groupKey(p) { const parts = p.split('/'); return parts.length > 1 ? parts.slice(0, -1).join('/') : parts[0]; }
+function addStaged(files) {
+  staged.push(...files.filter(f => IMG.test(f.file.name) && !f.file.name.startsWith('.')));
+  renderStaged();
+}
+function renderStaged() {
+  const groups = {};
+  staged.forEach(s => (groups[groupKey(s.path)] ||= []).push(s));
+  const keys = Object.keys(groups).sort();
+  $('#staged').hidden = !keys.length;
+  $('#stagedTitle').textContent = `${keys.length} kledingstuk${keys.length === 1 ? '' : 'ken'}, ${staged.length} foto's`;
+  $('#stagedList').replaceChildren(...keys.map(k => {
+    const n = groups[k].length;
+    return el('li', { textContent: `${k.split('/').pop()}  ·  ${n === 1 ? '1 foto' : `1 overzicht + ${n - 1} close-up${n > 2 ? 's' : ''}`}` });
+  }));
+}
+$('#start').onclick = async () => {
+  const btn = $('#start'); btn.disabled = true; btn.textContent = 'Uploaden…';
+  try {
+    const fd = new FormData();
+    staged.forEach(s => { fd.append('files', s.file, s.file.name); fd.append('paths', s.path); });
+    const r = await api('/api/batches', { method: 'POST', body: fd });
+    staged = []; renderStaged();
+    current = r.id; show('batches');
+  } catch (e) { alert('Uploaden mislukt: ' + e.message); }
+  btn.disabled = false; btn.textContent = 'Start';
+};
+
+// ---- batches
+async function loadBatches() {
+  $('#batchView').hidden = true; $('#batchList').hidden = false;
+  const rows = await api('/api/batches');
+  $('#batchList').replaceChildren(...(rows.length ? rows.map(b => {
+    const done = (b.ok || 0) + (b.review || 0) + (b.err || 0);
+    return el('div', { className: 'batch', onclick: () => openBatch(b.id) },
+      el('strong', { textContent: b.name }),
+      el('span', { className: 'muted small', textContent: b.owner }),
+      el('span', { className: 'spacer' }),
+      el('span', { className: 'small', textContent: `${b.ok || 0} klaar · ${b.review || 0} check even${b.busy ? ` · ${b.busy} bezig` : ''}` }),
+      el('div', { className: 'bar' }, el('i', { style: `width:${b.n ? 100 * done / b.n : 0}%` })));
+  }) : [el('p', { className: 'muted', textContent: 'Nog geen batches.' })]));
+  timer = setInterval(() => { if (!$('#tab-batches').hidden && $('#batchView').hidden) loadBatches(); }, 5000);
+}
+$('#back').onclick = () => { current = null; clearInterval(timer); loadBatches(); };
+
+const cards = {};
+async function openBatch(id) {
+  current = id; clearInterval(timer);
+  $('#batchList').hidden = true; $('#batchView').hidden = false;
+  $('#zipOk').href = `/api/batches/${id}/zip?which=ok`;
+  $('#zipAll').href = `/api/batches/${id}/zip?which=all`;
+  $('#items').replaceChildren(); for (const k in cards) delete cards[k];
+  await refresh();
+  timer = setInterval(refresh, 4000);
+}
+async function refresh() {
+  if (!current) return;
+  const { batch, items } = await api('/api/batches/' + current);
+  $('#bvTitle').textContent = batch.name;
+  const c = s => items.filter(i => i.status === s).length;
+  const busy = c('queued') + c('running');
+  $('#bvStats').textContent = `${c('ok')} klaar · ${c('review')} check even${c('error') ? ` · ${c('error')} fout` : ''}${busy ? ` · ${busy} bezig` : ''}`;
+  items.forEach(it => renderCard(it));
+  if (!busy) clearInterval(timer);
+}
+function renderCard(it) {
+  const key = it.id + it.status + it.progress;
+  if (cards[it.id] && cards[it.id].key === key) return;
+  const labels = { ok: 'Klaar', review: 'Check even', error: 'Fout', queued: 'In de wachtrij', running: 'Bezig' };
+  const done = ['ok', 'review'].includes(it.status);
+  const last = [...it.log].reverse().find(l => l.issues || l.error) || {};
+  const issues = it.status === 'review' ? (last.issues || []) : it.status === 'error' ? [last.error || it.progress] : [];
+  const t = Date.now();
+  const card = el('div', { className: 'card' },
+    el('div', { className: 'pair' },
+      el('div', { className: 'orig' }, el('img', { src: `/files/item/${it.id}/original`, loading: 'lazy', onclick: e => zoom(e.target.src) })),
+      el('div', {}, done ? el('img', { src: `/files/item/${it.id}/result?t=${t}`, loading: 'lazy', onclick: e => zoom(e.target.src) }) : el('div', { className: 'spin' }))),
+    el('div', { className: 'meta' },
+      el('div', { className: 'row' },
+        el('strong', { textContent: it.name }),
+        el('span', { className: 'chip ' + it.status, textContent: labels[it.status] || it.status }),
+        el('span', { className: 'spacer' }),
+        done || it.status === 'error' ? el('button', { className: 'btn small', textContent: 'Opnieuw', onclick: () => retry(it.id) }) : el('span', { className: 'muted small', textContent: it.progress || '' })),
+      issues.length ? el('ul', { className: 'issues' }, ...issues.map(i => el('li', { textContent: i }))) : ''));
+  if (cards[it.id]) cards[it.id].node.replaceWith(card); else $('#items').append(card);
+  cards[it.id] = { key, node: card };
+}
+async function retry(id) { await api(`/api/items/${id}/retry`, { method: 'POST' }); clearInterval(timer); await refresh(); timer = setInterval(refresh, 4000); }
+function zoom(src) { const lb = el('div', { className: 'lightbox', onclick: () => lb.remove() }, el('img', { src })); document.body.append(lb); }
+
+// ---- library
+async function loadLibrary() {
+  const rows = await api('/api/library');
+  $('#lib').replaceChildren(...rows.map(r => el('div', { className: 'card' },
+    el('img', { src: `/files/library/${r.id}`, loading: 'lazy' }),
+    el('div', { className: 'meta' },
+      el('strong', { textContent: r.name }),
+      r.note ? el('div', { className: 'muted small', textContent: r.note }) : '',
+      el('button', { className: 'btn small', style: 'margin-top:8px', textContent: 'Verwijderen', onclick: async () => { await api('/api/library/' + r.id, { method: 'DELETE' }); loadLibrary(); } })))));
+}
+$('#libForm').addEventListener('submit', async e => {
+  e.preventDefault();
+  try { await api('/api/library', { method: 'POST', body: new FormData(e.target) }); e.target.reset(); loadLibrary(); }
+  catch (err) { alert(err.message); }
+});
+
+api('/api/me').then(u => $('#who').textContent = u.email);
+</script>
+</body>
+</html>

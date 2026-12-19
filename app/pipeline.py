@@ -1,0 +1,414 @@
+"""Flatlay pipeline: phone photo -> studio flatlay with exact labels.
+
+Steps per item:
+  1. find labels/details in the original and crop close-ups
+  2. generate the flatlay (Gemini image model) with style refs, close-ups and the brand library
+  3. paste real label pixels (from the brand library or the original) over AI-drawn labels
+  4. vision check against the original; retry with a targeted fix if it fails
+  5. deterministic finishing: same canvas, background and margins for every item
+"""
+import base64
+import io
+import json
+import os
+import time
+import urllib.error
+import urllib.request
+
+import cv2
+import numpy as np
+from PIL import Image, ImageFilter, ImageOps
+
+try:
+    import pillow_heif
+
+    pillow_heif.register_heif_opener()  # iPhone HEIC files
+except ImportError:  # pragma: no cover
+    pass
+
+API = "https://generativelanguage.googleapis.com/v1beta/models"
+IMAGE_MODEL = os.environ.get("IMAGE_MODEL", "gemini-3-pro-image")
+VISION_MODEL = os.environ.get("VISION_MODEL", "gemini-3.1-pro-preview")
+BRAND = os.environ.get("BRAND_NAME", "AICHE")  # helps the checker read stylised letters, never sent to the generator
+
+
+def api_key():
+    return os.environ["GEMINI_API_KEY"]
+
+
+# ---------------------------------------------------------------- helpers
+
+def load(path):
+    return ImageOps.exif_transpose(Image.open(path)).convert("RGB")
+
+
+def jpeg_b64(im, max_side=2048, quality=92):
+    im = im.copy()
+    im.thumbnail((max_side, max_side))
+    buf = io.BytesIO()
+    im.save(buf, "JPEG", quality=quality)
+    return base64.b64encode(buf.getvalue()).decode()
+
+
+def img_part(im, max_side=2048):
+    return {"inline_data": {"mime_type": "image/jpeg", "data": jpeg_b64(im, max_side)}}
+
+
+def call(model, parts, config, retries=4):
+    body = json.dumps({"contents": [{"role": "user", "parts": parts}], "generationConfig": config}).encode()
+    for attempt in range(retries):
+        req = urllib.request.Request(f"{API}/{model}:generateContent", data=body,
+                                     headers={"Content-Type": "application/json", "x-goog-api-key": api_key()})
+        try:
+            with urllib.request.urlopen(req, timeout=300) as r:
+                return json.load(r)
+        except urllib.error.HTTPError as e:
+            msg = e.read().decode(errors="replace")[:500]
+            if e.code in (429, 500, 502, 503, 504) and attempt < retries - 1:
+                time.sleep(5 * 2 ** attempt)
+                continue
+            raise RuntimeError(f"Gemini {e.code}: {msg}") from None
+        except (urllib.error.URLError, TimeoutError):
+            if attempt < retries - 1:
+                time.sleep(5 * 2 ** attempt)
+                continue
+            raise
+
+
+def call_json(parts):
+    d = call(VISION_MODEL, parts, {"responseMimeType": "application/json"})
+    text = "".join(p.get("text", "") for p in d["candidates"][0]["content"]["parts"])
+    return json.loads(text)
+
+
+def as_list(v, key="labels"):
+    if isinstance(v, list):
+        return v
+    if isinstance(v, dict):
+        for k in (key, "items", "details", "results"):
+            if isinstance(v.get(k), list):
+                return v[k]
+    return []
+
+
+def box_px(box, w, h, grow=0.0):
+    y0, x0, y1, x1 = [c / 1000 for c in box]
+    gx, gy = (x1 - x0) * grow, (y1 - y0) * grow
+    return (max(0, int((x0 - gx) * w)), max(0, int((y0 - gy) * h)),
+            min(w, int((x1 + gx) * w)), min(h, int((y1 + gy) * h)))
+
+
+def get_box(d, *keys):
+    for k in keys:
+        if d.get(k):
+            return d[k]
+    return None
+
+
+# ---------------------------------------------------------------- 1. close-ups
+
+DETAIL_PROMPT = """This is a phone photo of a garment. Find every brand label, sewn-on patch, embroidery, print,
+logo and distinctive small detail with text. Return ONLY JSON:
+[{"name": "...", "kind": "woven_label|patch|embroidery|print|other", "box_2d": [ymin, xmin, ymax, xmax]}]
+with boxes normalised to 0-1000."""
+
+
+def detail_crops(orig):
+    try:
+        items = as_list(call_json([img_part(orig), {"text": DETAIL_PROMPT}]))
+    except Exception:
+        return []
+    out = []
+    for it in items:
+        box = get_box(it, "box_2d", "box")
+        if not box or len(box) != 4:
+            continue
+        c = orig.crop(box_px(box, orig.width, orig.height, grow=0.35))
+        if min(c.size) < 8:
+            continue
+        c.thumbnail((768, 768))
+        if max(c.size) < 512:
+            f = 512 / max(c.size)
+            c = c.resize((round(c.width * f), round(c.height * f)), Image.LANCZOS)
+        out.append((f'{it.get("name", "detail")} ({it.get("kind", "")})', c))
+    return out
+
+
+# ---------------------------------------------------------------- 2. generation
+
+GEN_PROMPT = """You are a professional e-commerce product photographer and retoucher.
+
+IMAGE 1 is a phone photo of a garment (the PRODUCT). The STYLE REFERENCES are other garments: copy only their
+background, light, framing and layout, never their design, labels or text.
+
+Produce a new photo of the PRODUCT as a professional flat lay:
+- Shot perfectly top-down, garment laid flat, symmetrical, neatly smoothed, centered, front side up, no hanger, no hands, no props.
+- Background, lighting, framing, soft shadow and colour grading exactly like the style references: seamless very light
+  grey-white studio background, soft even diffused light, subtle natural soft shadow, crisp high-end catalogue look,
+  portrait 2:3 frame with generous even margins.
+- The garment must be COMPLETE. Where IMAGE 1 is cropped, continue it plausibly and conservatively in the same construction.
+
+FIDELITY IS THE TOP PRIORITY. This is a real product that will be sold:
+- Keep the exact same colour, wash, fading, fabric texture, knit/weave pattern, seams, panels, stitching colour, pockets,
+  zips, buttons, rivets and hardware as IMAGE 1 and its close-ups.
+- Every label, patch, embroidery and print must keep its exact position, size, shape, font, letter case and spelling.
+  Do not invent, translate, restyle, move or add any text or logo. Only show labels and logos visible in IMAGE 1 or its
+  close-ups; if the garment shows no label, show none.
+- Do not add any detail that is not in IMAGE 1.
+"""
+
+
+def generate(orig, refs, details, library, extra=""):
+    parts = [{"text": "IMAGE 1 (PRODUCT):"}, img_part(orig)]
+    for i, r in enumerate(refs, 1):
+        parts += [{"text": f"STYLE REFERENCE {i}:"}, img_part(r, 1024)]
+    for desc, c in details:
+        parts += [{"text": f"CLOSE-UP OF THE PRODUCT - {desc}. Reproduce this exactly:"}, img_part(c, 768)]
+    for item in library:
+        parts += [{"text": f"BRAND LIBRARY - the real '{item['name']}' of this brand ({item.get('note', '')}). "
+                           "Use it only where the product actually has this element, and then reproduce it exactly:"},
+                  img_part(item["image"], 768)]
+    parts.append({"text": GEN_PROMPT + ("\nCORRECTIONS FROM THE PREVIOUS ATTEMPT:\n" + extra if extra else "")})
+    d = call(IMAGE_MODEL, parts, {"responseModalities": ["IMAGE"],
+                                  "imageConfig": {"aspectRatio": "2:3", "imageSize": "2K"}})
+    for p in d["candidates"][0]["content"]["parts"]:
+        data = p.get("inlineData") or p.get("inline_data")
+        if data:
+            return Image.open(io.BytesIO(base64.b64decode(data["data"]))).convert("RGB")
+    raise RuntimeError("model returned no image")
+
+
+# ---------------------------------------------------------------- 3. label paste
+
+MATCH_PROMPT = """IMAGE A is a phone photo of a garment, IMAGE B is a studio photo of the same garment.
+{lib}Find every flat sewn-on label or patch (woven label, leather/fabric patch) visible in IMAGE B.
+For each return its bounding box in B, its bounding box in A if it is fully visible there (else null),
+and the number of the matching BRAND LIBRARY image if one matches exactly (else null).
+box_a must be null when the label in A is partly covered (e.g. by a hanger), folded, or too small to read.
+Return ONLY JSON: [{{"name": "...", "box_b": [ymin,xmin,ymax,xmax], "box_a": [...] or null, "library": n or null}}]
+Boxes normalised to 0-1000."""
+
+
+def _order(pts):
+    pts = pts.reshape(4, 2).astype(np.float32)
+    s, d = pts.sum(1), np.diff(pts, axis=1).ravel()
+    return np.array([pts[s.argmin()], pts[d.argmin()], pts[s.argmax()], pts[d.argmax()]], np.float32)
+
+
+def _quad(img, rect, min_fill=0.15):
+    """Corners of the brightest rectangular blob (a light label) inside rect."""
+    x0, y0, x1, y1 = rect
+    g = cv2.cvtColor(img[y0:y1, x0:x1], cv2.COLOR_RGB2GRAY)
+    if g.size == 0:
+        return None
+    _, th = cv2.threshold(cv2.GaussianBlur(g, (5, 5), 0), 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
+    th = cv2.morphologyEx(th, cv2.MORPH_CLOSE, np.ones((7, 7), np.uint8))
+    cs, _ = cv2.findContours(th, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    if not cs:
+        return None
+    c = max(cs, key=cv2.contourArea)
+    if cv2.contourArea(c) < min_fill * g.size:
+        return None
+    return _order(cv2.boxPoints(cv2.minAreaRect(c))) + np.array([x0, y0], np.float32)
+
+
+def _rectify(img, q):
+    wa = int(max(np.linalg.norm(q[0] - q[1]), np.linalg.norm(q[3] - q[2])))
+    ha = int(max(np.linalg.norm(q[0] - q[3]), np.linalg.norm(q[1] - q[2])))
+    M = cv2.getPerspectiveTransform(q, np.float32([[0, 0], [wa, 0], [wa, ha], [0, ha]]))
+    return cv2.warpPerspective(img, M, (wa, ha))
+
+
+def _paste(B, flat, qb):
+    ha, wa = flat.shape[:2]
+    wb, hb = np.linalg.norm(qb[0] - qb[1]), np.linalg.norm(qb[0] - qb[3])
+    if (wa > ha) != (wb > hb):  # rotate source to B's orientation
+        flat = cv2.rotate(flat, cv2.ROTATE_90_CLOCKWISE)
+        ha, wa = flat.shape[:2]
+    M = cv2.getPerspectiveTransform(np.float32([[0, 0], [wa, 0], [wa, ha], [0, ha]]), qb)
+    h, w = B.shape[:2]
+    warped = cv2.warpPerspective(flat, M, (w, h), flags=cv2.INTER_CUBIC)
+    mask = cv2.warpPerspective(np.full((ha, wa), 255, np.uint8), M, (w, h))
+    mask = cv2.erode(mask, np.ones((5, 5), np.uint8))
+    m = mask > 200
+    if m.sum() < 50:
+        return B, False
+    src, dst = warped[m].astype(np.float32), B[m].astype(np.float32)
+    # match the studio light of the generated label (brightness/contrast per channel)
+    warped = np.clip((warped.astype(np.float32) - src.mean(0)) / (src.std(0) + 1e-3) * dst.std(0) + dst.mean(0),
+                     0, 255).astype(np.uint8)
+    alpha = cv2.GaussianBlur(mask, (5, 5), 0).astype(np.float32)[..., None] / 255
+    return (warped * alpha + B * (1 - alpha)).astype(np.uint8), True
+
+
+def fix_labels(orig, gen, library):
+    lib_txt = ""
+    parts = [{"text": "IMAGE A:"}, img_part(orig), {"text": "IMAGE B:"}, img_part(gen)]
+    if library:
+        lib_txt = "BRAND LIBRARY images follow the two photos, numbered from 1.\n"
+        for i, item in enumerate(library, 1):
+            parts += [{"text": f"BRAND LIBRARY {i}: {item['name']}"}, img_part(item["image"], 768)]
+    parts.append({"text": MATCH_PROMPT.format(lib=lib_txt)})
+    try:
+        labels = as_list(call_json(parts))
+    except Exception as e:
+        return gen, [f"label search failed: {str(e)[:120]}"]
+    A, B = np.asarray(orig), np.asarray(gen).copy()
+    log = []
+    for L in labels:
+        name = L.get("name", "label")
+        box_b = get_box(L, "box_b", "box_2d_b")
+        if not box_b:
+            continue
+        qb = _quad(B, box_px(box_b, B.shape[1], B.shape[0], grow=0.25))
+        if qb is None:
+            log.append(f"{name}: corners not found")
+            continue
+        # the found corners must agree with the model's box, else we would paste in the wrong place
+        bx0, by0, bx1, by1 = box_px(box_b, B.shape[1], B.shape[0])
+        box_area = max(1, (bx1 - bx0) * (by1 - by0))
+        q_area = cv2.contourArea(qb.reshape(-1, 1, 2))
+        cx, cy = qb[:, 0].mean(), qb[:, 1].mean()
+        if not (0.4 < q_area / box_area < 2.2 and bx0 <= cx <= bx1 and by0 <= cy <= by1):
+            log.append(f"{name}: kept AI version (label outline unclear)")
+            continue
+        flat = None
+        lib_i = L.get("library")
+        if isinstance(lib_i, int) and 1 <= lib_i <= len(library):
+            li = np.asarray(library[lib_i - 1]["image"])
+            ql = _quad(li, (0, 0, li.shape[1], li.shape[0]), min_fill=0.3)
+            flat = _rectify(li, ql) if ql is not None else li
+            source = "brand library"
+        else:
+            box_a = get_box(L, "box_a", "box_2d_a")
+            if box_a:
+                qa = _quad(A, box_px(box_a, A.shape[1], A.shape[0], grow=0.25))
+                if qa is not None:
+                    cand = _rectify(A, qa)
+                    ra = max(cand.shape[:2]) / max(1, min(cand.shape[:2]))
+                    wb, hb = np.linalg.norm(qb[0] - qb[1]), np.linalg.norm(qb[0] - qb[3])
+                    rb = max(wb, hb) / max(1, min(wb, hb))
+                    if 0.7 < ra / rb < 1.4:  # same shape, so it is the same label
+                        flat = cand
+                        source = "original photo"
+        if flat is None:
+            log.append(f"{name}: kept AI version (no clean source)")
+            continue
+        B, ok = _paste(B, flat, qb)
+        log.append(f"{name}: replaced from {source}" if ok else f"{name}: too small to replace")
+    return Image.fromarray(B), log
+
+
+# ---------------------------------------------------------------- 4. check
+
+CHECK_PROMPT = """You are a strict quality inspector for e-commerce product photos.
+IMAGE A is the original phone photo of a real garment. IMAGE B is an AI-made studio flat lay that must show the SAME
+garment. Close-ups of A and the brand's real labels (BRAND LIBRARY) may follow; they are the ground truth for details.
+
+Check:
+1. Every label/patch/embroidery/print in A is in B at the same place with exactly the same letters, spelling, letter case,
+   font style and layout. Flag misspellings, changed fonts, missing text, invented text or logos.
+2. Colour, wash/fading, fabric texture, knit or weave pattern match.
+3. Construction matches: panels, seams, stitching, pockets (count and shape), zips, buttons, rivets, ribbing, collar.
+4. A label partly hidden in A (e.g. by a hanger) may be complete in B if what is visible matches.
+5. Nothing is added in B that is not in A. Parts cut off in A may be completed in B if plausible.
+6. B is a clean top-down flat lay on a light grey-white background, no hanger.
+
+Answer ONLY with JSON:
+{"pass": true/false, "issues": ["short description", ...],
+ "fix_instruction": "one precise instruction for the image model to correct all issues, referring to positions"}
+pass is true only if there are no label/text issues and no clear product differences.
+The brand name on labels is "{brand}"; stylised or embroidered letters that read as "{brand}" are correct."""
+
+
+def check(orig, gen, details, library):
+    parts = [{"text": "IMAGE A (original):"}, img_part(orig), {"text": "IMAGE B (generated):"}, img_part(gen)]
+    for desc, c in details:
+        parts += [{"text": f"CLOSE-UP FROM A - {desc}:"}, img_part(c, 768)]
+    for item in library:
+        parts += [{"text": f"BRAND LIBRARY - {item['name']}:"}, img_part(item["image"], 768)]
+    parts.append({"text": CHECK_PROMPT.replace("{brand}", BRAND)})
+    v = call_json(parts)
+    if isinstance(v, list):
+        v = v[0] if v else {}
+    v.setdefault("pass", False)
+    v.setdefault("issues", [])
+    return v
+
+
+# ---------------------------------------------------------------- 5. finishing
+
+CANVAS_W, CANVAS_H = 2000, 3000
+MAX_W, MAX_H = 0.80, 0.82
+BG_LEFT, BG_RIGHT = 234, 246
+
+
+def _background():
+    ramp = np.linspace(BG_LEFT, BG_RIGHT, CANVAS_W, dtype=np.float32)
+    bg = np.repeat(ramp[None, :], CANVAS_H, axis=0)
+    return np.clip(np.stack([bg, bg, bg + 1.5], axis=-1), 0, 255).astype(np.uint8)
+
+
+def finish(im):
+    a = np.asarray(im, dtype=np.int16)
+    h, w, _ = a.shape
+    k = max(4, w // 33)
+    bg_row = np.median(np.concatenate([a[:, :k], a[:, -k:]], axis=1), axis=1)[:, None, :]
+    diff = np.abs(a - bg_row).max(axis=-1).astype(np.float32)
+    alpha = np.clip((diff - 6) / 34, 0, 1)
+    mask = Image.fromarray((alpha * 255).astype(np.uint8)).filter(ImageFilter.GaussianBlur(1.2))
+    ys, xs = np.where(np.asarray(mask) > 128)
+    if len(xs) == 0:
+        return im
+    x0, y0, x1, y1 = xs.min(), ys.min(), xs.max() + 1, ys.max() + 1
+    pad = int(0.04 * max(x1 - x0, y1 - y0))
+    box = (max(0, x0 - pad), max(0, y0 - pad), min(w, x1 + pad), min(h, y1 + pad))
+    s = min(MAX_W * CANVAS_W / (x1 - x0), MAX_H * CANVAS_H / (y1 - y0))
+    crop, mcrop = im.crop(box), mask.crop(box)
+    size = (round(crop.width * s), round(crop.height * s))
+    crop, mcrop = crop.resize(size, Image.LANCZOS), mcrop.resize(size, Image.LANCZOS)
+    canvas = Image.fromarray(_background())
+    cx, cy = (x0 + x1) / 2 - box[0], (y0 + y1) / 2 - box[1]
+    canvas.paste(crop, (round(CANVAS_W / 2 - cx * s), round(CANVAS_H / 2 - cy * s)), mcrop)
+    return canvas
+
+
+# ---------------------------------------------------------------- orchestration
+
+def process_item(main_path, closeup_paths, refs, library, workdir, tries=3, progress=lambda msg: None):
+    """Returns dict(status='ok'|'review', result=path, log=[...])."""
+    os.makedirs(workdir, exist_ok=True)
+    orig = load(main_path)
+    progress("labels zoeken")
+    details = detail_crops(orig)
+    for p in closeup_paths:
+        c = load(p)
+        c.thumbnail((1024, 1024))
+        details.append(("extra close-up supplied by the user", c))
+    log, extra, attempts = [], "", []
+    for t in range(1, tries + 1):
+        try:
+            progress(f"poging {t}: genereren")
+            gen = generate(orig, refs, details, library, extra)
+            gen.save(os.path.join(workdir, f"try{t}_raw.png"))
+            progress(f"poging {t}: labels terugplaatsen")
+            fixed, lab = fix_labels(orig, gen, library)
+            fixed.save(os.path.join(workdir, f"try{t}.png"))
+            progress(f"poging {t}: controleren")
+            verdict = check(orig, fixed, details, library)
+        except Exception as e:
+            log.append({"try": t, "error": str(e)[:300]})
+            continue
+        log.append({"try": t, "labels": lab, "pass": verdict["pass"], "issues": verdict["issues"]})
+        attempts.append((len(verdict["issues"]), t, fixed))
+        if verdict["pass"]:
+            out = os.path.join(workdir, "result.jpg")
+            finish(fixed).save(out, quality=95)
+            return {"status": "ok", "result": out, "log": log}
+        extra = verdict.get("fix_instruction", "")
+    if not attempts:
+        return {"status": "error", "result": None, "log": log}
+    _, t, best = min(attempts, key=lambda a: (a[0], a[1]))
+    out = os.path.join(workdir, "result.jpg")
+    finish(best).save(out, quality=95)
+    return {"status": "review", "result": out, "log": log}

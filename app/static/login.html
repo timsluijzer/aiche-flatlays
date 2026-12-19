@@ -1,0 +1,26 @@
+<!DOCTYPE html>
+<html lang="nl">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Flatlays · Inloggen</title>
+<link rel="stylesheet" href="/static/style.css">
+</head>
+<body class="login">
+  <main class="login-box">
+    <h1>Flatlays</h1>
+    <p class="muted">Van telefoonfoto naar studioflatlay.</p>
+    <p id="err" class="err" hidden></p>
+    <a class="btn primary wide" href="/auth/google">Inloggen met Google</a>
+    <p class="muted small">Alleen voor accounts van het team.</p>
+  </main>
+<script>
+  const f = new URLSearchParams(location.search).get('fout');
+  if (f) {
+    const e = document.getElementById('err');
+    e.textContent = f === 'domein' ? 'Dit Google-account hoort niet bij het team.' : 'Inloggen mislukt, probeer het opnieuw.';
+    e.hidden = false;
+  }
+</script>
+</body>
+</html>

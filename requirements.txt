@@ -1,0 +1,8 @@
+fastapi==0.*
+uvicorn[standard]
+python-multipart
+itsdangerous
+pillow
+pillow-heif
+numpy
+opencv-python-headless

@@ -24,7 +24,7 @@ from . import collection, pipeline
 HERE = os.path.dirname(os.path.abspath(__file__))
 DATA = os.environ.get("DATA_DIR", os.path.join(HERE, "..", "data"))
 WORKERS = int(os.environ.get("WORKERS", "3"))  # each item holds several full-size images in memory
-TRIES = int(os.environ.get("TRIES", "3"))
+TRIES = int(os.environ.get("TRIES", "2"))  # a third try rarely fixed what two could not, and costs minutes
 SECRET = os.environ.get("SECRET_KEY") or secrets.token_hex(32)
 IMG_EXT = (".jpg", ".jpeg", ".png", ".webp", ".heic", ".heif")
 os.makedirs(os.path.join(DATA, "uploads"), exist_ok=True)

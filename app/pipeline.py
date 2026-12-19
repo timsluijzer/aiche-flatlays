@@ -29,7 +29,8 @@ except ImportError:  # pragma: no cover
 
 API = "https://generativelanguage.googleapis.com/v1beta/models"
 IMAGE_MODEL = os.environ.get("IMAGE_MODEL", "gemini-nano-banana-3")
-VISION_MODEL = os.environ.get("VISION_MODEL", "gemini-3.1-pro-preview")
+# Flash: 10K requests/day on Tier 1 (3.1 Pro allows only 250/day, too few for a collection) and much faster
+VISION_MODEL = os.environ.get("VISION_MODEL", "gemini-3.8-flash")
 BRAND = os.environ.get("BRAND_NAME", "AICHE")  # helps the checker read stylised letters, never sent to the generator
 
 
@@ -38,6 +39,7 @@ BRAND = os.environ.get("BRAND_NAME", "AICHE")  # helps the checker read stylised
 PRICES = {
     "gemini-3-pro-image": {"in": 2.0, "text_out": 12.0, "image_out": 120.0},
     "gemini-3.1-pro-preview": {"in": 2.0, "text_out": 12.0, "image_out": 12.0},
+    "gemini-3.8-flash": {"in": 0.5, "text_out": 3.0, "image_out": 3.0},  # estimate, flash-class pricing
     # Nano Banana 3: ~$0.05 per 2K image
     "gemini-nano-banana-3": {"in": 0.5, "text_out": 3.0, "image_out": 45.0},
 }

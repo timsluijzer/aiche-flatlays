@@ -53,6 +53,10 @@ class BudgetExceeded(RuntimeError):
     pass
 
 
+class Stopped(RuntimeError):
+    """The item was deleted while it was being made."""
+
+
 def cost_of(model, usage):
     p = PRICES.get(model, DEFAULT_PRICE)
     cost = usage.get("promptTokenCount", 0) * p["in"]
@@ -665,7 +669,7 @@ def process_item(main_path, closeup_paths, refs, library, workdir, tries=3, prog
                 verdict["pass"] = False
                 verdict["issues"] = list(verdict.get("issues") or []) + [
                     "Het label uit de merkbibliotheek kon niet worden geplaatst."]
-        except BudgetExceeded:
+        except (BudgetExceeded, Stopped):
             raise
         except Exception as e:
             log.append({"try": t, "error": str(e)[:300]})
@@ -719,3 +723,31 @@ def classify_views(paths):
         front, back = back, None
     rest = [p for p in paths if p not in (front, back)]
     return front, back, rest
+
+
+GROUP_PROMPT = """These {n} numbered photos were uploaded together. They show one or more garments: whole views
+(front or back) and close-ups of details such as labels, buttons, pockets or fabric.
+Group the photos by garment: every close-up goes with the garment it belongs to (match fabric, colour, pattern,
+labels and construction). A garment's front and back belong together. Photos of different garments never share a group.
+Return ONLY JSON: {{"groups": [[photo numbers], ...]}} using every number from 1 to {n} exactly once."""
+
+
+def group_photos(paths):
+    """Split loose photos into garments. Falls back to one garment per photo if the answer is unusable."""
+    if len(paths) < 2:
+        return [list(paths)]
+    parts = []
+    for i, p in enumerate(paths, 1):
+        parts += [{"text": f"PHOTO {i}:"}, img_part(load(p), 512)]
+    parts.append({"text": GROUP_PROMPT.format(n=len(paths))})
+    try:
+        d = call_json(parts)
+        groups = (d[0] if isinstance(d, list) else d).get("groups") or []
+        flat = [int(x) for g in groups for x in g]
+        if sorted(flat) != list(range(1, len(paths) + 1)):
+            raise ValueError("incomplete grouping")
+        return [[paths[int(x) - 1] for x in g] for g in groups if g]
+    except BudgetExceeded:
+        raise
+    except Exception:
+        return [[p] for p in paths]

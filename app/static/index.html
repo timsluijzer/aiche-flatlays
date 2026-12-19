@@ -56,7 +56,9 @@
         <span class="muted small" id="bvCost"></span>
         <a class="btn small" id="zipOk">Download goedgekeurd</a>
         <a class="btn small" id="zipAll">Download alles</a>
+        <button class="btn small" id="delBatch">Batch verwijderen</button>
       </div>
+      <p class="muted" id="grouping" hidden>Losse foto's worden per kledingstuk gegroepeerd…</p>
       <div class="grid" id="items"></div>
     </div>
   </section>
@@ -181,15 +183,15 @@ function addStaged(files) {
   renderStaged();
 }
 function renderStaged() {
-  const groups = {};
-  staged.forEach(s => (groups[groupKey(s.path)] ||= []).push(s));
+  const groups = {}, loose = [];
+  staged.forEach(s => s.path.includes('/') ? (groups[groupKey(s.path)] ||= []).push(s) : loose.push(s));
   const keys = Object.keys(groups).sort();
-  $('#staged').hidden = !keys.length;
-  $('#stagedTitle').textContent = `${keys.length} kledingstuk${keys.length === 1 ? '' : 'ken'}, ${staged.length} foto's`;
-  $('#stagedList').replaceChildren(...keys.map(k => {
-    const n = groups[k].length;
-    return el('li', { textContent: `${k.split('/').pop()}  ·  ${n === 1 ? '1 foto' : `${n} foto's (voor, achter en close-ups worden herkend)`}` });
-  }));
+  $('#staged').hidden = !staged.length;
+  $('#stagedTitle').textContent = `${staged.length} foto's` + (keys.length ? ` · ${keys.length} map${keys.length === 1 ? '' : 'pen'}` : '');
+  $('#stagedList').replaceChildren(
+    ...keys.map(k => { const n = groups[k].length;
+      return el('li', { textContent: `${k.split('/').pop()}  ·  ${n === 1 ? '1 foto' : `${n} foto's (voor, achter en close-ups worden herkend)`}` }); }),
+    ...(loose.length ? [el('li', { textContent: `${loose.length} losse foto${loose.length === 1 ? '' : "'s"}  ·  de app groepeert ze zelf per kledingstuk` })] : []));
 }
 $('#start').onclick = async () => {
   const btn = $('#start'); btn.disabled = true; btn.textContent = 'Uploaden…';
@@ -235,6 +237,8 @@ async function openBatch(id) {
 async function refresh() {
   if (!current) return;
   const { batch, items, cost, styles, collection } = await api('/api/batches/' + current);
+  $('#grouping').hidden = !batch.grouping;
+  [...$('#items').children].forEach(n => { if (!items.some(i => cards[i.id] && cards[i.id].node === n)) n.remove(); });
   const toConfirm = styles.length ? items.filter(i => ['ok', 'review'].includes(i.status) && i.match !== 'hand').length : 0;
   batchStyles = styles; 
   $('#bvTitle').textContent = batch.name + (collection ? ` · ${collection.season} ${collection.name}` : '');
@@ -243,7 +247,7 @@ async function refresh() {
   const busy = c('queued') + c('running');
   $('#bvStats').textContent = `${c('ok')} klaar · ${c('review')} check even${c('error') ? ` · ${c('error')} fout` : ''}${busy ? ` · ${busy} bezig` : ''}${toConfirm ? ` · ${toConfirm} koppeling${toConfirm > 1 ? 'en' : ''} bevestigen` : ''}`;
   items.forEach(it => renderCard(it));
-  if (!busy && !items.some(i => i.progress === 'koppelen aan Excel')) clearInterval(timer);
+  if (!busy && !batch.grouping && !items.some(i => i.progress === 'koppelen aan Excel')) clearInterval(timer);
 }
 let batchStyles = [];
 function styleLabel(s) { return `${s.no ? s.no + '. ' : ''}${s.name}${s.color ? ' · ' + s.color : ''}`; }
@@ -273,7 +277,8 @@ function renderCard(it) {
         el('strong', { textContent: it.name }),
         el('span', { className: 'chip ' + it.status, textContent: labels[it.status] || it.status }),
         el('span', { className: 'spacer' }),
-        it.status === 'paused' ? el('button', { className: 'btn small', textContent: 'Opnieuw', onclick: () => retry(it.id) }) : el('span', { className: 'muted small', textContent: done ? (it.log.some(l => l.own_upload) ? 'eigen versie' : '') : (it.progress || '') })),
+        it.status === 'paused' ? el('button', { className: 'btn small', textContent: 'Opnieuw', onclick: () => retry(it.id) }) : el('span', { className: 'muted small', textContent: done ? (it.log.some(l => l.own_upload) ? 'eigen versie' : '') : (it.progress || '') }),
+        el('button', { className: 'btn small icon', title: 'Verwijderen', textContent: '✕', onclick: () => delItem(it) })),
       issues.length ? el('ul', { className: 'issues' }, ...issues.map(i => el('li', { textContent: i }))) : '',
       batchStyles.length && done ? styleRow(it) : '',
       done || it.status === 'error' ? actionsRow(it) : ''));
@@ -332,6 +337,17 @@ function actionsRow(it) {
 }
 async function retry(id, note = '', side = 'both') { const fd = new FormData(); fd.append('note', note); fd.append('side', side);
   await api(`/api/items/${id}/retry`, { method: 'POST', body: fd }); clearInterval(timer); await refresh(); timer = setInterval(refresh, 4000); }
+async function delItem(it) {
+  if (!confirm(`"${it.name}" verwijderen?` + (['queued', 'running'].includes(it.status) ? ' Het maken wordt gestopt.' : ''))) return;
+  await api('/api/items/' + it.id, { method: 'DELETE' });
+  if (cards[it.id]) { cards[it.id].node.remove(); delete cards[it.id]; }
+  refresh();
+}
+$('#delBatch').onclick = async () => {
+  if (!confirm('Deze hele batch verwijderen? Lopende foto\'s worden gestopt.')) return;
+  await api('/api/batches/' + current, { method: 'DELETE' });
+  $('#back').onclick();
+};
 function zoom(src) { const lb = el('div', { className: 'lightbox', onclick: () => lb.remove() }, el('img', { src })); document.body.append(lb); }
 
 // ---- library

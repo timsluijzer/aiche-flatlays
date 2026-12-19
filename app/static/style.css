@@ -115,3 +115,4 @@ nav button { padding: 7px 9px; }
 .match select { flex: 1; min-width: 140px; }
 .card .pair + .pair { border-top: 1px solid var(--line); }
 .actions .side { width: 52px; }
+.btn.icon { padding: 4px 8px; }

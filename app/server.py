@@ -63,7 +63,8 @@ CREATE TABLE IF NOT EXISTS styles (id INTEGER PRIMARY KEY AUTOINCREMENT, collect
 for table, col in [("batches", "collection TEXT"), ("items", "style INTEGER"), ("items", "match TEXT"),
                    ("items", "note TEXT"), ("items", "cands TEXT"), ("items", "why TEXT"),
                    ("items", "back TEXT"), ("items", "result_back TEXT"), ("items", "st_front TEXT"),
-                   ("items", "st_back TEXT"), ("items", "views INTEGER")]:
+                   ("items", "st_back TEXT"), ("items", "views INTEGER"),
+                   ("batches", "grouping INTEGER")]:
     try:
         CON.execute(f"ALTER TABLE {table} ADD COLUMN {col}")
     except sqlite3.OperationalError:
@@ -309,7 +310,10 @@ def run_item(item_id, sides=("front", "back")):
     if not it:
         return
     q("UPDATE items SET status='running', progress='starten' WHERE id=?", (item_id,))
-    setp = lambda m: q("UPDATE items SET progress=? WHERE id=?", (m, item_id))
+    def setp(m):
+        if not q("SELECT 1 FROM items WHERE id=?", (item_id,), one=True):
+            raise pipeline.Stopped()
+        q("UPDATE items SET progress=? WHERE id=?", (m, item_id))
     try:
         pipeline._ctx.item = item_id
         if not it["views"]:
@@ -348,6 +352,8 @@ def run_item(item_id, sides=("front", "back")):
             match_item(item_id)
     except pipeline.BudgetExceeded:
         q("UPDATE items SET status='paused', progress='maandlimiet bereikt' WHERE id=?", (item_id,))
+    except pipeline.Stopped:
+        pass
     except Exception as e:
         q("UPDATE items SET status='error', progress=?, log=? WHERE id=?",
           (str(e)[:200], json.dumps([{"error": str(e)[:500]}]), item_id))
@@ -400,19 +406,21 @@ async def create_batch(request: Request, u=Depends(current_user)):
     bid = uuid.uuid4().hex[:12]
     bdir = os.path.join(DATA, "uploads", bid)
     os.makedirs(bdir)
-    groups = {}
+    groups, loose = {}, []
     for i, f in enumerate(files):
         rel = paths[i] if i < len(paths) and paths[i] else f.filename
         parts = [p for p in rel.replace("\\", "/").split("/") if p]
         if not parts[-1].lower().endswith(IMG_EXT) or parts[-1].startswith("."):
             continue
-        # photos in the same (deepest) folder form one item; loose photos are an item each
-        key = "/".join(parts[:-1]) if len(parts) > 1 else parts[-1]
+        # photos in the same (deepest) folder form one item; loose photos are grouped by the AI afterwards
         dst = os.path.join(bdir, uuid.uuid4().hex[:8] + "_" + safe(parts[-1]))
         with open(dst, "wb") as out:
             out.write(await f.read())
-        groups.setdefault(key, []).append((parts[-1].lower(), dst))
-    if not groups:
+        if len(parts) > 1:
+            groups.setdefault("/".join(parts[:-1]), []).append((parts[-1].lower(), dst))
+        else:
+            loose.append((parts[-1].lower(), dst))
+    if not groups and not loose:
         raise HTTPException(400, "Geen foto's gevonden (jpg, png, heic)")
     name = form.get("name") or time.strftime("Batch %d-%m %H:%M")
     cid = form.get("collection") or None
@@ -421,14 +429,44 @@ async def create_batch(request: Request, u=Depends(current_user)):
     q("INSERT INTO batches (id, name, owner, created, collection) VALUES (?,?,?,?,?)",
       (bid, name, u["email"], time.time(), cid))
     for key, photos in sorted(groups.items()):
-        photos.sort()  # first photo (e.g. IMG_0001) is the overview, the rest are close-ups
-        iid = uuid.uuid4().hex[:12]
-        q("INSERT INTO items (id, batch, name, main, closeups, status, progress, result, log, created) "
-          "VALUES (?,?,?,?,?,?,?,?,?,?)",
-          (iid, bid, os.path.splitext(key.split("/")[-1])[0], photos[0][1], json.dumps([p for _, p in photos[1:]]),
-           "queued", "in de wachtrij", None, "[]", time.time()))
-        pool.submit(run_item, iid)
+        photos.sort()
+        add_item(bid, os.path.splitext(key.split("/")[-1])[0], [p for _, p in photos])
+    if loose:
+        loose.sort()  # phone names are in shooting order, so one garment's photos are next to each other
+        q("UPDATE batches SET grouping=1 WHERE id=?", (bid,))
+        pool.submit(group_loose, bid, [p for _, p in loose], [n for n, _ in loose])
     return {"id": bid, "items": len(groups)}
+
+
+def add_item(bid, name, photos):
+    iid = uuid.uuid4().hex[:12]
+    q("INSERT INTO items (id, batch, name, main, closeups, status, progress, result, log, created) "
+      "VALUES (?,?,?,?,?,?,?,?,?,?)",
+      (iid, bid, name, photos[0], json.dumps(photos[1:]), "queued", "in de wachtrij", None, "[]", time.time()))
+    pool.submit(run_item, iid)
+
+
+def group_loose(bid, paths, names):
+    """Loose photos: let the AI decide which belong to the same garment (in chunks of consecutive photos)."""
+    try:
+        name_of = dict(zip(paths, names))
+        for start in range(0, len(paths), 20):
+            for g in pipeline.group_photos(paths[start:start + 20]):
+                add_item(bid, os.path.splitext(name_of[g[0]])[0], g)
+    except pipeline.BudgetExceeded:
+        for p, n in zip(paths, names):
+            add_item(bid, os.path.splitext(n)[0], [p])
+    finally:
+        q("UPDATE batches SET grouping=0 WHERE id=?", (bid,))
+
+
+@app.delete("/api/items/{iid}")
+def delete_item(iid: str, u=Depends(current_user)):
+    it = q("SELECT status FROM items WHERE id=?", (iid,), one=True)
+    if not it:
+        raise HTTPException(404)
+    q("DELETE FROM items WHERE id=?", (iid,))  # a running job finds its item gone and its updates touch nothing
+    return {"ok": True}
 
 
 @app.get("/api/batches")

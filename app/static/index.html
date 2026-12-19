@@ -165,11 +165,12 @@ async function loadBatches() {
   }) : [el('p', { className: 'muted', textContent: 'Nog geen batches.' })]));
   timer = setInterval(() => { if (!$('#tab-batches').hidden && $('#batchView').hidden) loadBatches(); }, 5000);
 }
-$('#back').onclick = () => { current = null; clearInterval(timer); loadBatches(); };
+$('#back').onclick = () => { current = null; history.replaceState(null, '', location.pathname); clearInterval(timer); loadBatches(); };
 
 const cards = {};
 async function openBatch(id) {
   current = id; clearInterval(timer);
+  history.replaceState(null, '', '#batch=' + id);
   $('#batchList').hidden = true; $('#batchView').hidden = false;
   $('#zipOk').href = `/api/batches/${id}/zip?which=ok`;
   $('#zipAll').href = `/api/batches/${id}/zip?which=all`;
@@ -229,6 +230,9 @@ $('#libForm').addEventListener('submit', async e => {
 });
 
 api('/api/me').then(u => $('#who').textContent = u.email);
+// deep links: #batch=<id> opens a batch, #library opens the library
+if (location.hash.startsWith('#batch=')) { current = location.hash.slice(7); show('batches'); }
+else if (location.hash === '#library') show('library');
 </script>
 </body>
 </html>

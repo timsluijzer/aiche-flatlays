@@ -321,13 +321,17 @@ pass is true only if there are no label/text issues and no clear product differe
 The brand name on labels is "{brand}"; stylised or embroidered letters that read as "{brand}" are correct."""
 
 
-def check(orig, gen, details, library):
+def check(orig, gen, details, library, replaced=()):
     parts = [{"text": "IMAGE A (original):"}, img_part(orig), {"text": "IMAGE B (generated):"}, img_part(gen)]
     for desc, c in details:
         parts += [{"text": f"CLOSE-UP FROM A - {desc}:"}, img_part(c, 768)]
     for item in library:
         parts += [{"text": f"BRAND LIBRARY - {item['name']}:"}, img_part(item["image"], 768)]
-    parts.append({"text": CHECK_PROMPT.replace("{brand}", BRAND)})
+    note = ""
+    if replaced:
+        note = ("\nAlready verified: these labels in B were replaced with the real label pixels, so their text is correct "
+                "even if it looks soft at this size. Do not report their text: " + "; ".join(replaced))
+    parts.append({"text": CHECK_PROMPT.replace("{brand}", BRAND) + note})
     v = call_json(parts)
     if isinstance(v, list):
         v = v[0] if v else {}
@@ -395,7 +399,8 @@ def process_item(main_path, closeup_paths, refs, library, workdir, tries=3, prog
             fixed, lab = fix_labels(orig, gen, library)
             fixed.save(os.path.join(workdir, f"try{t}.png"))
             progress(f"poging {t}: controleren")
-            verdict = check(orig, fixed, details, library)
+            replaced = [l.split(":")[0] for l in lab if "replaced from" in l]
+            verdict = check(orig, fixed, details, library, replaced)
         except Exception as e:
             log.append({"try": t, "error": str(e)[:300]})
             continue

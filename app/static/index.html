@@ -448,7 +448,7 @@ async function openColl(id) {
   $('#styles').replaceChildren(...styles.map(s => {
     const ok = s.items.find(i => i.status === 'ok' && i.match === 'hand'), any = ok || s.items[0];
     return el('div', { className: 'card' + (ok ? '' : ' missing') },
-      el('div', { className: 'pair' },
+      el('div', { className: 'pair' + (any ? ' three' : ''), style: any ? 'grid-template-columns:1fr 1fr 1fr' : '' },
         el('div', {}, s.drawing ? el('img', { src: `/files/style/${s.id}`, loading: 'lazy' }) : ''),
         el('div', {}, any ? el('img', { src: `/files/item/${any.id}/result`, loading: 'lazy', onclick: e => zoom(e.target.src) }) : el('span', { className: 'muted small', textContent: 'nog geen foto' })),
         any ? el('div', {}, backOf(s, any) ? el('img', { src: backOf(s, any), loading: 'lazy', onclick: e => zoom(e.target.src) }) : el('span', { className: 'muted small', textContent: 'geen achterkant' })) : ''),

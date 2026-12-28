@@ -118,4 +118,4 @@ nav button { padding: 7px 9px; }
 .btn.icon { padding: 4px 8px; }
 
 select.ws { font-family: var(--mono); text-transform: uppercase; letter-spacing: .06em; font-size: 12px; border: 1px solid var(--ink); background: var(--bg); color: var(--ink); padding: 6px 8px; border-radius: 2px; }
-.styles .pair:has(> div:nth-child(3)) { grid-template-columns: 1fr 1fr 1fr; }
+.styles .pair.three { grid-template-columns: 1fr 1fr 1fr; }

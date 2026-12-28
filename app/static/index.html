@@ -381,8 +381,10 @@ function actionsRow(it) {
   };
   return el('div', { className: 'actions' },
     el('div', { className: 'row' }, note, which, el('button', { className: 'btn small', textContent: 'Opnieuw', onclick: () => retry(it.id, note.value, which ? which.value : 'both') })),
+    it.status === 'review' ? el('div', { className: 'row' }, el('button', { className: 'btn small primary', textContent: 'Goedkeuren', title: 'Foto is goed zoals hij is', onclick: () => approve(it.id) })) : '',
     ...sides.map(sideTools));
 }
+async function approve(id) { await api(`/api/items/${id}/approve`, { method: 'POST' }); clearInterval(timer); await refresh(); timer = setInterval(refresh, 4000); }
 async function retry(id, note = '', side = 'both') { const fd = new FormData(); fd.append('note', note); fd.append('side', side);
   await api(`/api/items/${id}/retry`, { method: 'POST', body: fd }); clearInterval(timer); await refresh(); timer = setInterval(refresh, 4000); }
 async function delItem(it) {
@@ -430,6 +432,12 @@ async function loadCollections() {
     el('div', { className: 'bar' }, el('i', { style: `width:${c.styles ? 100 * c.done / c.styles : 0}%` })))) :
     [el('p', { className: 'muted', textContent: 'Nog geen collecties.' })]));
 }
+// the back: the chosen photo's own back, else a second photo linked to the same style
+function backOf(s, any) {
+  if (any.has_back) return `/files/item/${any.id}/result_back`;
+  const other = s.items.find(i => i.id !== any.id && i.match === 'hand');
+  return other ? `/files/item/${other.id}/result` : '';
+}
 async function openColl(id) {
   currentColl = id; history.replaceState(null, '', '#collection=' + id);
   const { collection, styles } = await api('/api/collections/' + id);
@@ -442,7 +450,8 @@ async function openColl(id) {
     return el('div', { className: 'card' + (ok ? '' : ' missing') },
       el('div', { className: 'pair' },
         el('div', {}, s.drawing ? el('img', { src: `/files/style/${s.id}`, loading: 'lazy' }) : ''),
-        el('div', {}, any ? el('img', { src: `/files/item/${any.id}/result`, loading: 'lazy', onclick: e => zoom(e.target.src) }) : el('span', { className: 'muted small', textContent: 'nog geen foto' }))),
+        el('div', {}, any ? el('img', { src: `/files/item/${any.id}/result`, loading: 'lazy', onclick: e => zoom(e.target.src) }) : el('span', { className: 'muted small', textContent: 'nog geen foto' })),
+        any ? el('div', {}, backOf(s, any) ? el('img', { src: backOf(s, any), loading: 'lazy', onclick: e => zoom(e.target.src) }) : el('span', { className: 'muted small', textContent: 'geen achterkant' })) : ''),
       el('div', { className: 'meta' }, el('strong', { textContent: styleLabel(s) }),
         el('div', { className: 'muted small', textContent: s.category + (s.items.length > 1 ? ` · ${s.items.length} foto's` : '') + (any && !ok ? ' · nog bevestigen' : '') })));
   }));

@@ -768,6 +768,18 @@ async def upload_own(iid: str, file: UploadFile = File(...), side: str = Form("f
     return {"ok": True}
 
 
+@app.post("/api/items/{iid}/approve")
+def approve(iid: str, u=Depends(current_user)):
+    """The team accepts the photo as it is: 'check even' becomes final, and a proposed Excel link is confirmed."""
+    it = own_item(iid, u)
+    if it["status"] in ("queued", "running") or not it["result"]:
+        raise HTTPException(400, "Dit item is nog niet klaar.")
+    log = json.loads(it["log"] or "[]") + [{"approved": u["email"], "ts": time.time()}]
+    q("UPDATE items SET status='ok', st_front='ok', st_back=CASE WHEN back IS NOT NULL THEN 'ok' ELSE st_back END, "
+      "match=CASE WHEN style IS NOT NULL THEN 'hand' ELSE match END, log=? WHERE id=?", (json.dumps(log), iid))
+    return {"ok": True}
+
+
 @app.post("/api/items/{iid}/style")
 def set_style(iid: str, style: str = Form(""), u=Depends(current_user)):
     it = own_item(iid, u)
@@ -820,11 +832,11 @@ def get_collection(cid: str, u=Depends(current_user)):
         raise HTTPException(404)
     out = []
     for s in styles_of(cid):
-        its = q("""SELECT id, status, match FROM items WHERE style=? AND result IS NOT NULL
+        its = q("""SELECT id, status, match, result_back IS NOT NULL has_back FROM items WHERE style=? AND result IS NOT NULL
                    ORDER BY match='hand' DESC, status='ok' DESC, created DESC""",
                 (s["id"],))
         out.append({"id": s["id"], "no": s["no"], "name": s["name"], "category": s["category"], "color": s["color"],
-                    "drawing": bool(s["drawing"]), "items": [dict(i) for i in its]})
+                    "drawing": bool(s["drawing"]), "items": [dict(i, has_back=bool(i["has_back"])) for i in its]})
     return {"collection": {k: c[k] for k in ("id", "season", "name", "filename")}, "styles": out}
 
 
